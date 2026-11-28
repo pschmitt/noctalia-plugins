@@ -168,7 +168,7 @@ local function detailsCommand(device)
     .. mainPath
     .. " org.freedesktop.UPower.Device TimeToEmpty 2>/dev/null); printf 'BATTERY\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$full\" \"$design\" \"$start\" \"$finish\" \"$rate\" \"$tofull\" \"$toempty\"; "
     .. "@upower@ -e 2>/dev/null | while IFS= read -r d; do [ \"$d\" = "
-    .. "'" .. mainPath .. "' ] && continue; [ \"$d\" = '/org/freedesktop/UPower/devices/DisplayDevice' ] && continue; info=$(@upower@ -i \"$d\" 2>/dev/null); percent=$(printf '%s\\n' \"$info\" | @sed@ -n 's/^[[:space:]]*percentage:[[:space:]]*\\([0-9][0-9]*\\)%.*/\\1/p'); [ -z \"$percent\" ] && continue; label=$(printf '%s\\n' \"$info\" | @sed@ -n 's/^[[:space:]]*model:[[:space:]]*//p'); [ -z \"$label\" ] && label=${d##*/}; kind=$(printf '%s\\n' \"$info\" | @sed@ -n 's/^[[:space:]]*\\(mouse\\|keyboard\\|phone\\|tablet\\|touchpad\\|headset\\|headphones\\)$/\\1/p'); state=$(printf '%s\\n' \"$info\" | @sed@ -n 's/^[[:space:]]*state:[[:space:]]*//p'); printf 'DEVICE\\t%s\\t%s\\t%s\\t%s\\n' \"$label\" \"$percent\" \"$kind\" \"$state\"; done"
+    .. "'" .. mainPath .. "' ] && continue; [ \"$d\" = '/org/freedesktop/UPower/devices/DisplayDevice' ] && continue; info=$(@upower@ -i \"$d\" 2>/dev/null); percent=$(printf '%s\\n' \"$info\" | @sed@ -n 's/^[[:space:]]*percentage:[[:space:]]*\\([0-9][0-9]*\\)%.*/\\1/p'); [ -z \"$percent\" ] && continue; label=$(printf '%s\\n' \"$info\" | @sed@ -n 's/^[[:space:]]*model:[[:space:]]*//p'); [ -z \"$label\" ] && label=${d##*/}; kind=$(printf '%s\\n' \"$info\" | @sed@ -n 's/^[[:space:]]*\\(mouse\\|keyboard\\|phone\\|tablet\\|touchpad\\|headset\\|headphones\\)$/\\1/p'); state=$(printf '%s\\n' \"$info\" | @sed@ -n 's/^[[:space:]]*state:[[:space:]]*//p'); serial=$(printf '%s\\n' \"$info\" | @sed@ -n 's/^[[:space:]]*serial:[[:space:]]*//p'); printf 'DEVICE\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$label\" \"$percent\" \"$kind\" \"$state\" \"$serial\"; done"
 end
 
 local function parseDetails(output)
@@ -181,6 +181,7 @@ local function parseDetails(output)
     timeToEmpty = nil,
     devices = {},
   }
+  local seenSerials = {}
   for line in (output or ""):gmatch("[^\n]+") do
     local full, design, start, finish, rate, toFull, toEmpty =
       line:match("^BATTERY\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)$")
@@ -199,8 +200,11 @@ local function parseDetails(output)
       details.timeToFull = parseNumber(toFull)
       details.timeToEmpty = parseNumber(toEmpty)
     else
-      local label, percent, kind, state = line:match("^DEVICE\t(.-)\t(%d+)\t(.-)\t(.-)$")
-      if label and percent then
+      local label, percent, kind, state, serial = line:match("^DEVICE\t(.-)\t(%d+)\t(.-)\t(.-)\t(.-)$")
+      if label and percent and (serial == "" or not seenSerials[serial]) then
+        if serial ~= "" then
+          seenSerials[serial] = true
+        end
         table.insert(details.devices, { label = label, percent = tonumber(percent), kind = kind, state = state })
       end
     end
