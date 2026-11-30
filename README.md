@@ -1,6 +1,6 @@
 # Noctalia plugins
 
-[![nixbot](https://nixbot.brkn.lol/repos/github/pschmitt/noctalia-plugins/badge.svg?branch=main)](https://nixbot.brkn.lol/repos/github/pschmitt/noctalia-plugins) [![circus](https://build.brkn.lol/badge/noctalia-plugins.svg)](https://build.brkn.lol/badge/noctalia-plugins)
+[![circus](https://build.brkn.lol/badge/noctalia-plugins.svg)](https://build.brkn.lol/badge/noctalia-plugins)
 
 ![Noctalia plugins interface screenshot](./assets/noctalia-plugins-hero.png)
 
