@@ -1,0 +1,11 @@
+{
+  "settings": {
+    "animations_enabled": {
+      "label": "Enable animations",
+      "description": "Animate the input recall and confirmation."
+    },
+    "cursor": {
+      "output": "Output"
+    }
+  }
+}
