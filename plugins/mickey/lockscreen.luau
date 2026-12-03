@@ -37,7 +37,10 @@ end
 
 render = function()
   local returned = phase == "returned"
-  if input.mode == "local" and not returned then
+  -- Only this PC's own input on another computer can be brought back. While
+  -- another computer is in use with its own input ("away"), this PC's pointer
+  -- is still here, so there is nothing to show.
+  if input.mode ~= "recallable" and not returned then
     desktopWidget.setVisible(false)
     return
   end
