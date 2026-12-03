@@ -42,6 +42,7 @@
           noctalia-ha = pkgs.callPackage ./pkgs/noctalia-ha { };
           noctalia-lan-mouse = pkgs.callPackage ./pkgs/noctalia-lan-mouse { };
           noctalia-mic-state = pkgs.callPackage ./pkgs/noctalia-mic-state { };
+          noctalia-mickey = pkgs.callPackage ./pkgs/noctalia-mickey { mickey = null; };
           noctalia-obs-studio = pkgs.callPackage ./pkgs/noctalia-obs-studio { };
           noctalia-screencast = pkgs.callPackage ./pkgs/noctalia-screencast { };
           noctalia-syncthing = pkgs.callPackage ./pkgs/noctalia-syncthing { };
@@ -58,6 +59,7 @@
               (pkgs.callPackage ./pkgs/noctalia-ha { })
               (pkgs.callPackage ./pkgs/noctalia-lan-mouse { })
               (pkgs.callPackage ./pkgs/noctalia-mic-state { })
+              (pkgs.callPackage ./pkgs/noctalia-mickey { mickey = null; })
               (pkgs.callPackage ./pkgs/noctalia-obs-studio { })
               (pkgs.callPackage ./pkgs/noctalia-screencast { })
               (pkgs.callPackage ./pkgs/noctalia-syncthing { })
