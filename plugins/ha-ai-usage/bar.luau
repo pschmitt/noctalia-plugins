@@ -3,6 +3,7 @@
 local shared = require("./shared.luau")
 local items = noctalia.state.get("ha_ai_usage.items") or {}
 local errorMessage = noctalia.state.get("ha_ai_usage.error") or ""
+local problems = noctalia.state.get("ha_ai_usage.problems") or {}
 
 local function providerIcon(card, size, color)
   if card.image then return ui.image({ path = card.image, width = size, height = size, fit = "contain" }) end
@@ -115,6 +116,11 @@ end
 -- so the account still shows a number instead of an empty row.
 local function tooltip(cards)
   local rows = {}
+  -- Broken integrations first: they are why the bar shows a warning, and an
+  -- account whose sensors are all unavailable has no row of its own below.
+  for _, problem in ipairs(problems) do
+    rows[#rows + 1] = { key = "⚠ " .. tostring(problem.title), value = tostring(problem.detail) }
+  end
   for _, card in ipairs(cards) do
     local values = {}
     for _, metric in ipairs(card.metrics) do
@@ -137,7 +143,17 @@ local function render()
   if #children == 0 then
     children[#children + 1] = ui.glyph({ name = "chart-donut-3", size = tonumber(shared.config("bar_icon_size", 16)) or 16, color = "on_surface_variant" })
   end
-  if errorMessage ~= "" then children[#children + 1] = ui.glyph({ name = "alert-circle", size = 12, color = "error" }) end
+  if #problems > 0 then
+    -- A broken integration hides its account entirely (no data, no
+    -- segment), so this triangle is the only trace of it in the bar.
+    local warning = { ui.glyph({ name = "alert-triangle", size = tonumber(shared.config("bar_icon_size", 16)) or 16, color = "error" }) }
+    if #problems > 1 then
+      warning[#warning + 1] = ui.label({ text = tostring(#problems), fontSize = 10, fontWeight = "bold", color = "error", maxLines = 1 })
+    end
+    children[#children + 1] = ui.row({ align = "center", gap = 2 }, warning)
+  elseif errorMessage ~= "" then
+    children[#children + 1] = ui.glyph({ name = "alert-circle", size = 12, color = "error" })
+  end
   local gap = tonumber(shared.config("bar_spacing", 6)) or 6
   barWidget.render(ui.row({ align = "center", gap = gap * 2 }, children))
   barWidget.setTooltip(tooltip(shared.cards(items)))
@@ -150,6 +166,11 @@ end)
 
 noctalia.state.watch("ha_ai_usage.error", function(value)
   errorMessage = type(value) == "string" and value or ""
+  render()
+end)
+
+noctalia.state.watch("ha_ai_usage.problems", function(value)
+  problems = type(value) == "table" and value or {}
   render()
 end)
 

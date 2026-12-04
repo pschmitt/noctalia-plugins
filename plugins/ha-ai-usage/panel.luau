@@ -7,6 +7,7 @@ local shared = require("./shared.luau")
 ring.prune()
 local items = noctalia.state.get("ha_ai_usage.items") or {}
 local errorMessage = noctalia.state.get("ha_ai_usage.error") or ""
+local problems = noctalia.state.get("ha_ai_usage.problems") or {}
 local panelOpen = false
 
 local function providerIcon(card, size, color)
@@ -247,9 +248,40 @@ end
 
 -- The nonce keeps two identical commands distinct state values, so a second
 -- click on refresh reaches the service's watcher.
-local function sendCommand(action)
+local function sendCommand(action, path)
   commandSerial += 1
-  noctalia.state.set("ha_ai_usage.command", { action = action, n = tostring(noctalia.nowMs()) .. "-" .. tostring(commandSerial) })
+  noctalia.state.set("ha_ai_usage.command", { action = action, path = path, n = tostring(noctalia.nowMs()) .. "-" .. tostring(commandSerial) })
+end
+
+local REPAIRS_PATH = "/config/repairs"
+
+-- One row per broken integration instance, above the cards: the account it
+-- belongs to has no card (no usable sensors), so this is where it shows up.
+-- Repairs is where HA asks for the new key/token; the integration page is
+-- for setup errors with no repair of their own.
+local function problemRow(problem, compact)
+  return ui.row({ fill = "error/0.1", radius = 10, paddingH = 10, paddingV = compact and 6 or 8, align = "center", gap = 8 }, {
+    ui.glyph({ name = "alert-triangle", size = compact and 14 or 16, color = "error" }),
+    ui.column({ gap = 1, flexGrow = 1 }, {
+      ui.label({ text = tostring(problem.title), fontSize = compact and 12 or 13, fontWeight = "bold", color = "error", maxLines = 1 }),
+      ui.label({ text = tostring(problem.detail), fontSize = compact and 10 or 11, color = "on_surface_variant", maxLines = 2 }),
+    }),
+    ui.button({
+      glyph = "tool",
+      text = "Repairs",
+      variant = "ghost",
+      controlSize = "sm",
+      tooltip = "Open Repairs in Home Assistant",
+      onClick = function() sendCommand("open_ha", REPAIRS_PATH) end,
+    }),
+    ui.button({
+      glyph = "puzzle",
+      variant = "ghost",
+      controlSize = "sm",
+      tooltip = "Open the integration in Home Assistant",
+      onClick = function() sendCommand("open_ha", "/config/integrations/integration/" .. tostring(problem.domain)) end,
+    }),
+  })
 end
 
 local function render()
@@ -309,6 +341,9 @@ local function render()
       }),
     })
   end
+  for _, problem in ipairs(problems) do
+    children[#children + 1] = problemRow(problem, compact)
+  end
   children[#children + 1] = ui.scroll({ gap = compact and 6 or 10 }, content)
   panel.render(ui.column({ padding = compact and 10 or 14, gap = compact and 6 or 10 }, children))
 end
@@ -321,6 +356,10 @@ end)
 noctalia.state.watch("ha_ai_usage.error", function(value)
   errorMessage = type(value) == "string" and value or ""
   refreshingSince = nil
+  render()
+end)
+noctalia.state.watch("ha_ai_usage.problems", function(value)
+  problems = type(value) == "table" and value or {}
   render()
 end)
 function onConfigChanged() render() end

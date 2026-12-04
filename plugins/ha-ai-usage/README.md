@@ -12,6 +12,15 @@ The plugin first reads Home Assistant's integration registry and recognises load
 
 There is no user-maintained provider or sensor list. Each supported integration has its own appropriate metric and reset handling, while labels and icons come directly from Home Assistant. Codex's manually redeemable rate-limit resets ("banked resets") are also surfaced on its panel card when the underlying entity reports any as available, along with the soonest expiry.
 
+## Broken integrations
+
+When an account stops reporting, the bar shows a red warning triangle (with a count if more than one is affected) and the panel lists each affected account above the cards, with buttons to open Home Assistant's **Repairs** page or the integration's own page. Since the Repairs list and re-auth flows are only on HA's websocket API, the plugin detects the problem from what the REST API and templates show:
+
+- a config entry that is not loaded (setup error, setup retry, migration error), shown with HA's reason;
+- a loaded config entry none of whose entities has a value for more than ~2.5 minutes. This is what an expired key or token looks like (`ConfigEntryAuthFailed`): HA keeps the entry loaded, raises a re-authentication repair and every sensor becomes unavailable.
+
+Disabled config entries are ignored.
+
 ## Usage
 
 Add `pschmitt/ha-ai-usage:bar` to a Noctalia bar. Left click opens the attached panel; right click refreshes Home Assistant data immediately. Set **Bar: Display mode** to **Icon(s) only** for the requested compact mode: the bar shows only discovered metric icons while retaining the tooltip, refresh action, and full detail panel.

@@ -50,6 +50,69 @@ local function publishError(message)
   noctalia.state.set("ha_ai_usage.refreshing", false)
 end
 
+-- Broken integration instances. HA's REST API cannot list Repairs issues or
+-- in-progress (re-auth) flows (both are websocket-only), so this works from
+-- what REST and templates do show:
+--   * an entry that is not `loaded` (setup error/retry, with HA's reason);
+--   * an entry that is `loaded` but none of its entities has a value. This is what
+--     a runtime ConfigEntryAuthFailed looks like: HA keeps the entry loaded,
+--     opens a re-auth repair and every sensor goes unavailable. The metrics
+--     template drops unavailable sensors, so before this the account simply
+--     vanished from the bar.
+-- The no-data case gets a grace period, so an HA restart or a single failed
+-- poll does not flash a warning.
+local NO_DATA_GRACE_MS = 150000
+local TRANSIENT_STATES = { setup_in_progress = true, unload_in_progress = true }
+local STATE_TEXT = {
+  setup_error = "Setup failed",
+  setup_retry = "Setup failed, retrying",
+  migration_error = "Migration failed",
+  failed_unload = "Unload failed",
+  not_loaded = "Not loaded",
+}
+local noDataSince = {}
+
+local function setupDetail(entry)
+  local text = STATE_TEXT[entry.state] or ("State: " .. tostring(entry.state))
+  if type(entry.reason) == "string" and entry.reason ~= "" then
+    text ..= ": " .. entry.reason
+  end
+  return text
+end
+
+-- `liveEntries` (entry ids with at least one entity that has a value) is nil
+-- when the metrics request itself failed: report the setup problems that are
+-- known, but do not call every entry data-less.
+local function computeProblems(entries, liveEntries)
+  local withData = {}
+  for _, entryId in ipairs(liveEntries or {}) do withData[entryId] = true end
+  local now = noctalia.nowMs()
+  local seen = {}
+  local problems = {}
+  for _, entry in ipairs(entries) do
+    local problem = nil
+    if entry.state ~= "loaded" then
+      if not TRANSIENT_STATES[entry.state] then
+        problem = { kind = "setup", detail = setupDetail(entry) }
+      end
+    elseif liveEntries ~= nil and not withData[entry.entry_id] then
+      seen[entry.entry_id] = noDataSince[entry.entry_id] or now
+      if now - seen[entry.entry_id] >= NO_DATA_GRACE_MS then
+        problem = { kind = "no_data", detail = "No usable data: sensors unavailable, re-authentication may be required" }
+      end
+    end
+    if problem ~= nil then
+      problem.entry_id = entry.entry_id
+      problem.title = entry.title
+      problem.domain = entry.domain
+      problem.integration = entry.integration
+      problems[#problems + 1] = problem
+    end
+  end
+  if liveEntries ~= nil then noDataSince = seen end
+  return problems
+end
+
 -- The runtime only takes a command *line*, so a dynamic argument has to be
 -- shell-quoted by hand: wrap in single quotes and escape embedded ones.
 local function shq(value)
@@ -63,13 +126,13 @@ end
 -- and no-ops with exit 0; gio resolves the x-scheme-handler/http default
 -- directly. Ported from this repo's syncthing plugin, which solved the same
 -- problem for its own "open web GUI" button.
-local function openDashboard()
+local function openDashboard(pathOverride)
   local server, serverErr = readSecret("server_file")
   if not server then
     noctalia.state.set("ha_ai_usage.error", "Home Assistant " .. (serverErr or "credentials are unavailable"))
     return
   end
-  local path = shared.trim(noctalia.getConfig("panel_dashboard_path"))
+  local path = shared.trim(pathOverride or noctalia.getConfig("panel_dashboard_path"))
   if path == "" then path = "/" end
   if path:sub(1, 1) ~= "/" then path = "/" .. path end
   local url = shq(server:gsub("/+$", "") .. path)
@@ -113,14 +176,30 @@ local function discoveryTemplate(monitors)
     {%- endif -%}
   {%- endfor -%}
 {%- endfor -%}
-{{- ns.items | tojson -}}
+{#- Config entries with at least one entity holding a value. A loaded entry
+    missing here has gone dark (typically an auth failure). Checked per
+    integration rather than per metric: some metrics come from elsewhere
+    (Codex quotas are published over MQTT). -#}
+{%- set live = namespace(ids=[]) -%}
+{%- for monitor in monitors -%}
+  {%- for entity in integration_entities(monitor.domain) -%}
+    {%- if has_value(entity) -%}
+      {%- set entry_id = config_entry_id(entity) -%}
+      {%- if entry_id and entry_id not in live.ids -%}
+        {%- set live.ids = live.ids + [entry_id] -%}
+      {%- endif -%}
+    {%- endif -%}
+  {%- endfor -%}
+{%- endfor -%}
+{{- {"items": ns.items, "live_entries": live.ids} | tojson -}}
 ]]
   return template:gsub("__MONITORS__", encoded)
 end
 
-local function requestMetrics(server, token, requestGeneration, monitors, failures)
+local function requestMetrics(server, token, requestGeneration, monitors, failures, entries)
   if #monitors == 0 then
     inFlight = false
+    noctalia.state.set("ha_ai_usage.problems", computeProblems(entries, nil))
     noctalia.state.set("ha_ai_usage.items", {})
     publishError(#failures > 0 and ("Integration discovery failed: " .. table.concat(failures, ", ")) or "No supported, enabled AI usage integrations were found")
     return
@@ -136,14 +215,19 @@ local function requestMetrics(server, token, requestGeneration, monitors, failur
     inFlight = false
     noctalia.state.set("ha_ai_usage.refreshing", false)
     if not response.ok or response.status ~= 200 then
+      noctalia.state.set("ha_ai_usage.problems", computeProblems(entries, nil))
       publishError("Home Assistant usage discovery failed (HTTP " .. tostring(response.status) .. ")")
       return
     end
-    local items = noctalia.json.decode(response.body or "")
+    local decoded = noctalia.json.decode(response.body or "")
+    local items = type(decoded) == "table" and decoded.items or nil
     if type(items) ~= "table" then
+      noctalia.state.set("ha_ai_usage.problems", computeProblems(entries, nil))
       publishError("Home Assistant returned invalid usage data")
       return
     end
+    local liveEntries = type(decoded.live_entries) == "table" and decoded.live_entries or {}
+    noctalia.state.set("ha_ai_usage.problems", computeProblems(entries, liveEntries))
     noctalia.state.set("ha_ai_usage.items", items)
     noctalia.state.set("ha_ai_usage.error", #failures > 0 and ("Integration lookup issue: " .. table.concat(failures, ", ")) or "")
     noctalia.state.set("ha_ai_usage.refreshed_at", os.time())
@@ -158,11 +242,12 @@ local function discoverIntegrations(server, token, requestGeneration)
   local pending = #SUPPORTED_INTEGRATIONS
   local monitors = {}
   local failures = {}
+  local entries = {}
 
   local function finish()
     pending -= 1
     if pending == 0 and requestGeneration == generation then
-      requestMetrics(server, token, requestGeneration, monitors, failures)
+      requestMetrics(server, token, requestGeneration, monitors, failures, entries)
     end
   end
 
@@ -174,14 +259,24 @@ local function discoverIntegrations(server, token, requestGeneration)
     }, function(response)
       if requestGeneration ~= generation then return end
       if response.ok and response.status == 200 then
-        local entries = noctalia.json.decode(response.body or "")
-        if type(entries) == "table" then
-          for _, entry in ipairs(entries) do
-            if entry.state == "loaded" then
-              monitors[#monitors + 1] = integration
-              break
+        local decoded = noctalia.json.decode(response.body or "")
+        if type(decoded) == "table" then
+          local loaded = false
+          for _, entry in ipairs(decoded) do
+            -- Disabled entries are the user's choice, not a fault.
+            if type(entry) == "table" and type(entry.disabled_by) ~= "string" then
+              entries[#entries + 1] = {
+                entry_id = entry.entry_id,
+                title = type(entry.title) == "string" and entry.title or integration.id,
+                domain = integration.domain,
+                integration = integration.id,
+                state = entry.state,
+                reason = entry.reason,
+              }
+              if entry.state == "loaded" then loaded = true end
             end
           end
+          if loaded then monitors[#monitors + 1] = integration end
         else
           failures[#failures + 1] = integration.id .. " invalid JSON"
         end
@@ -220,6 +315,8 @@ noctalia.state.watch("ha_ai_usage.command", function(command)
     refresh()
   elseif command.action == "open_dashboard" then
     openDashboard()
+  elseif command.action == "open_ha" and type(command.path) == "string" then
+    openDashboard(command.path)
   end
 end)
 
