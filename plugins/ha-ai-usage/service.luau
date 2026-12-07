@@ -179,11 +179,13 @@ local function discoveryTemplate(monitors)
 {#- Config entries with at least one entity holding a value. A loaded entry
     missing here has gone dark (typically an auth failure). Checked per
     integration rather than per metric: some metrics come from elsewhere
-    (Codex quotas are published over MQTT). -#}
+    (Codex quotas are published over MQTT). Error counters do not count:
+    hass_claude_usage keeps `*_api_error` at 1 while every other sensor of a
+    re-auth-pending entry is unavailable. -#}
 {%- set live = namespace(ids=[]) -%}
 {%- for monitor in monitors -%}
   {%- for entity in integration_entities(monitor.domain) -%}
-    {%- if has_value(entity) -%}
+    {%- if has_value(entity) and not entity is search('_errors?$') -%}
       {%- set entry_id = config_entry_id(entity) -%}
       {%- if entry_id and entry_id not in live.ids -%}
         {%- set live.ids = live.ids + [entry_id] -%}
