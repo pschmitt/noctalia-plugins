@@ -103,28 +103,28 @@ key            = "auto_color"
 type           = "color"
 label_key      = "settings.auto_color.label"
 description_key = "settings.auto_color.description"
-default        = ""
+default        = "on_surface"
 
 [[setting]]
 key            = "manual_color"
 type           = "color"
 label_key      = "settings.manual_color.label"
 description_key = "settings.manual_color.description"
-default        = ""
+default        = "primary"
 
 [[setting]]
 key            = "full_color"
 type           = "color"
 label_key      = "settings.full_color.label"
 description_key = "settings.full_color.description"
-default        = ""
+default        = "error"
 
 [[setting]]
 key            = "load_high_color"
 type           = "color"
 label_key      = "settings.load_high_color.label"
 description_key = "settings.load_high_color.description"
-default        = ""
+default        = "on_error"
 
 # color_trigger = "temp": below temp_threshold_low / between / at-or-above
 # temp_threshold_high.
@@ -152,21 +152,21 @@ key            = "temp_low_color"
 type           = "color"
 label_key      = "settings.temp_low_color.label"
 description_key = "settings.temp_low_color.description"
-default        = ""
+default        = "on_surface"
 
 [[setting]]
 key            = "temp_mid_color"
 type           = "color"
 label_key      = "settings.temp_mid_color.label"
 description_key = "settings.temp_mid_color.description"
-default        = ""
+default        = "primary"
 
 [[setting]]
 key            = "temp_high_color"
 type           = "color"
 label_key      = "settings.temp_high_color.label"
 description_key = "settings.temp_high_color.description"
-default        = ""
+default        = "error"
 
 # color_trigger = "rpm": below rpm_threshold_low / between / at-or-above
 # rpm_threshold_high.
@@ -194,21 +194,21 @@ key            = "rpm_low_color"
 type           = "color"
 label_key      = "settings.rpm_low_color.label"
 description_key = "settings.rpm_low_color.description"
-default        = ""
+default        = "on_surface"
 
 [[setting]]
 key            = "rpm_mid_color"
 type           = "color"
 label_key      = "settings.rpm_mid_color.label"
 description_key = "settings.rpm_mid_color.description"
-default        = ""
+default        = "primary"
 
 [[setting]]
 key            = "rpm_high_color"
 type           = "color"
 label_key      = "settings.rpm_high_color.label"
 description_key = "settings.rpm_high_color.description"
-default        = ""
+default        = "error"
 
 [[setting]]
 key            = "thermal_zone"

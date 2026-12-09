@@ -47,14 +47,14 @@ max = 24
 # in one icon language than carry a project logo.
 [[setting]]
 key = "tracking_glyph"
-type = "glyph"
+type = "string"
 label_key = "settings.tracking_glyph.label"
 description_key = "settings.tracking_glyph.description"
 default = ""
 
 [[setting]]
 key = "stopped_glyph"
-type = "glyph"
+type = "string"
 label_key = "settings.stopped_glyph.label"
 description_key = "settings.stopped_glyph.description"
 default = ""
@@ -110,7 +110,7 @@ default = false
 
 [[setting]]
 key = "main_glyph"
-type = "glyph"
+type = "string"
 label_key = "settings.main_glyph.label"
 description_key = "settings.main_glyph.description"
 default = ""
