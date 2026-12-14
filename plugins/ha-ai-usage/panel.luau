@@ -253,12 +253,11 @@ local function sendCommand(action, path)
   noctalia.state.set("ha_ai_usage.command", { action = action, path = path, n = tostring(noctalia.nowMs()) .. "-" .. tostring(commandSerial) })
 end
 
-local REPAIRS_PATH = "/config/repairs"
-
 -- One row per broken integration instance, above the cards: the account it
 -- belongs to has no card (no usable sensors), so this is where it shows up.
--- Repairs is where HA asks for the new key/token; the integration page is
--- for setup errors with no repair of their own.
+-- The button opens the integration's page, not Repairs: the REST API cannot
+-- tell whether a repair exists, and the integration page shows a pending
+-- re-authentication ("Attention required") as well as setup errors.
 local function problemRow(problem, compact)
   return ui.row({ fill = "error/0.1", radius = 10, paddingH = 10, paddingV = compact and 6 or 8, align = "center", gap = 8 }, {
     ui.glyph({ name = "alert-triangle", size = compact and 14 or 16, color = "error" }),
@@ -267,15 +266,8 @@ local function problemRow(problem, compact)
       ui.label({ text = tostring(problem.detail), fontSize = compact and 10 or 11, color = "on_surface_variant", maxLines = 2 }),
     }),
     ui.button({
-      glyph = "tool",
-      text = "Repairs",
-      variant = "ghost",
-      controlSize = "sm",
-      tooltip = "Open Repairs in Home Assistant",
-      onClick = function() sendCommand("open_ha", REPAIRS_PATH) end,
-    }),
-    ui.button({
       glyph = "puzzle",
+      text = "Integration",
       variant = "ghost",
       controlSize = "sm",
       tooltip = "Open the integration in Home Assistant",
