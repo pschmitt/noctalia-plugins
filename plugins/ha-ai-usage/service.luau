@@ -60,8 +60,9 @@ end
 --     template drops unavailable sensors, so before this the account simply
 --     vanished from the bar.
 -- The no-data case gets a grace period, so an HA restart or a single failed
--- poll does not flash a warning.
-local NO_DATA_GRACE_MS = 150000
+-- poll does not flash a warning. Some integrations (Antigravity) only refresh
+-- every few minutes and stay unavailable for ~5 minutes after HA restarts.
+local NO_DATA_GRACE_MS = 600000
 local TRANSIENT_STATES = { setup_in_progress = true, unload_in_progress = true }
 local STATE_TEXT = {
   setup_error = "Setup failed",
@@ -97,8 +98,11 @@ local function computeProblems(entries, liveEntries)
       end
     elseif liveEntries ~= nil and not withData[entry.entry_id] then
       seen[entry.entry_id] = noDataSince[entry.entry_id] or now
-      if now - seen[entry.entry_id] >= NO_DATA_GRACE_MS then
-        problem = { kind = "no_data", detail = "No usable data: sensors unavailable, re-authentication may be required" }
+      local darkMs = now - seen[entry.entry_id]
+      if darkMs >= NO_DATA_GRACE_MS then
+        -- No way to tell a failing update from a pending re-auth over REST,
+        -- so do not claim either: the integration page shows both.
+        problem = { kind = "no_data", detail = string.format("All sensors unavailable for %d min (updates failing, or re-authentication needed)", darkMs // 60000) }
       end
     end
     if problem ~= nil then
