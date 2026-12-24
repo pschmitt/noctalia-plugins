@@ -5,28 +5,67 @@ on:
     - cron: "37 2 * * *" # runs daily at ~02:37 AM (UTC); off-the-hour to avoid GH Actions scheduler congestion
 
 permissions:
-  contents: write
-  id-token: write
-  issues: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  lockfile:
+  update:
     timeout-minutes: 60
     runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.update.outputs.changed }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install Nix
         uses: pschmitt/ci-workflows/.github/actions/nix-setup@main
 
       - name: Update flake.lock
-        uses: DeterminateSystems/update-flake-lock@main
+        id: update
+        uses: pschmitt/ci-workflows/.github/actions/flake-lock-update@main
+
+      - name: Upload the change
+        if: steps.update.outputs.changed == 'true'
+        uses: actions/upload-artifact@v7
         with:
+          name: flake-lock-update
+          path: flake-lock-update
+          retention-days: 3
+
+  # Has the token that can push, so it runs nothing but git and gh.
+  publish:
+    needs: update
+    if: needs.update.outputs.changed == 'true'
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download the change
+        uses: actions/download-artifact@v8
+        with:
+          name: flake-lock-update
+          path: ${{ runner.temp }}/update
+
+      - name: Open the pull request
+        uses: pschmitt/ci-workflows/.github/actions/publish-pr@main
+        with:
+          patch: ${{ runner.temp }}/update/flake-lock.patch
+          body-file: ${{ runner.temp }}/update/body.md
+          allowed-paths: flake.lock
           branch: chore/update-flake-lock
-          pr-title: "Update flake.lock"
+          title: "Update flake.lock"
+          commit-message: "flake.lock: Update"
+          token: ${{ github.token }}
