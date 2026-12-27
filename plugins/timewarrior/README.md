@@ -7,7 +7,7 @@ a per-day breakdown of the last two weeks.
 
 | Bar | Panel |
 | --- | --- |
-| ![Hourglass icon and running interval duration in the bar.](./screenshots/bar.png) | ![Timewarrior panel with a Start button and no tracked time today or in the last 14 days.](./screenshots/panel.png) |
+| ![Timewarrior icon and tracked time in the bar.](./screenshots/bar.png) | ![Timewarrior panel tracking time, with week, month and year totals and the intervals of today.](./screenshots/panel.png) |
 
 ## Requirement
 

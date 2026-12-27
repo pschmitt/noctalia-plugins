@@ -6,6 +6,10 @@ default) is only a safety net, and nothing runs but a cheap unit check every
 10 seconds while the service is inactive. Requires the input-state
 IPC extension supplied by nixos-config. No SSH is used for status.
 
+| Bar | Panel | Lock screen |
+| --- | --- | --- |
+| ![Mouse icon in the bar.](./screenshots/bar.png) | ![Lan Mouse panel listing two connected peers and one disconnected peer.](./screenshots/panel.png) | ![Lock screen button to bring input back.](./screenshots/lockscreen.png) |
+
 The snapshot separates enabled peers, live connections, acknowledged outgoing
 capture, and incoming input. Incoming and outgoing can both be present when
 multiple physical keyboards/mice are used; this is not a global cursor owner.

@@ -108,6 +108,49 @@
         }
       );
 
+      apps = forAllSystems (
+        system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+          fontsConf = pkgs.makeFontsConf {
+            fontDirectories = [
+              pkgs.jetbrains-mono
+              pkgs.dejavu_fonts
+            ];
+          };
+          screenshots = pkgs.writeShellApplication {
+            name = "noctalia-plugins-screenshots";
+            runtimeInputs = [
+              noctalia.packages.${system}.default
+              pkgs.dbus
+              pkgs.findutils
+              pkgs.fontconfig
+              pkgs.gnused
+              pkgs.grim
+              pkgs.imagemagick
+              pkgs.librsvg
+              pkgs.python3
+              pkgs.socat
+              pkgs.sway
+            ];
+            text = ''
+              export FONTCONFIG_FILE="${fontsConf}"
+              export TZDIR="${pkgs.tzdata}/share/zoneinfo"
+              export LIBGL_DRIVERS_PATH="${pkgs.mesa}/lib/dri"
+              export __EGL_VENDOR_LIBRARY_FILENAMES="${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json"
+              export GALLIUM_DRIVER="llvmpipe"
+              exec bash ./scripts/take-screenshots.sh "$@"
+            '';
+          };
+        in
+        {
+          screenshots = {
+            type = "app";
+            program = "${screenshots}/bin/noctalia-plugins-screenshots";
+          };
+        }
+      );
+
       formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixfmt);
     };
 }

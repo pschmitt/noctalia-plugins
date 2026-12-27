@@ -12,9 +12,9 @@ and the folders shared with that device.
 Device pages also expose the full device ID, a one-click clipboard copy
 action, and a QR code for pairing another Syncthing instance.
 
-| Bar | Panel |
-| --- | --- |
-| ![Syncthing tray icon with a green up-to-date checkmark badge.](./screenshots/bar.png) | ![Syncthing panel, Folders tab: four folders (Backups, Documents, Music, Pictures), all up to date.](./screenshots/panel.png) |
+| Bar | Panel | Desktop |
+| --- | --- | --- |
+| ![Syncthing icon with a sync badge and 81% in the bar.](./screenshots/bar.png) | ![Syncthing panel with four folders, one of them syncing.](./screenshots/panel.png) | ![Desktop widget with device and folder counts, progress and transfer rates.](./screenshots/desktop.png) |
 
 ## Setup
 
@@ -29,9 +29,10 @@ controls with a start button. Configure its command with the `start_command`
 plugin setting; commands are split on whitespace and run without a shell. The
 default starts the user service with `systemctl --user start syncthing`.
 
-The manifest declares the runtime commands it uses: `syncthing`, `gio`, and
-`xdg-open`. The Nix package supplies the plugin itself; install those commands
-through your normal desktop configuration.
+The manifest declares the runtime commands it uses: `syncthing`, `gio`,
+`xdg-open`, and `qrencode` (used for the device pairing QR code). The Nix
+package supplies the plugin itself; install those commands through your normal
+desktop configuration.
 
 ## Row indicators
 

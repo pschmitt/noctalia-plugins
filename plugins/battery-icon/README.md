@@ -8,23 +8,27 @@ plug/unplug sounds, and opens a compact power-control panel when clicked.
 
 | Bar | Panel |
 | --- | --- |
-| ![Green battery pill showing 80% with a charging bolt.](./screenshots/bar.png) | ![Power control panel with battery health, charge rate, charging threshold, connected peripheral battery levels, temperature, load average, and a caffeine toggle.](./screenshots/panel.png) |
+| ![Green battery pill showing 82% with a charging bolt.](./screenshots/bar.png) | ![Power control panel with battery health, time to full, charging threshold, peripheral battery levels, temperature, load average, TDP limit and a caffeine toggle.](./screenshots/panel.png) |
 
 ## Requirements
 
 The Nix package bundles absolute paths for its command-line helpers:
-ImageMagick, `powerprofilesctl`, `upower`, `udevadm`, `busctl`, and `stdbuf`.
+ImageMagick, `powerprofilesctl`, `upower`, `busctl`, `systemctl`,
+`systemd-inhibit`, `systemd-run`, `stdbuf`, and `find`.
 It expects an UPower-compatible battery device (normally `BAT0`) and, for live
 power state, the system D-Bus.
 
 ## Setup
 
 Enable `pschmitt/battery-icon` in Noctalia and place
-`pschmitt/battery-icon:bar` in a bar. Its popup includes the system power
-profile selector, charge level/health/thresholds, other UPower battery levels,
-and temperature/load from Fan Control. Fan Auto/Full blast/Manual controls are
-shown by default when Fan Control supports direct control; disable them with
-**Show fan controls** in **Settings → Plugins → Battery Icon**.
+`pschmitt/battery-icon:bar` in a bar (or `pschmitt/battery-icon:lockscreen`
+on the lockscreen). Its popup includes the system power-profile selector,
+charge level/health/thresholds, other UPower peripheral battery levels, CPU
+temperature and load average (via Noctalia's system monitor with sysfs/procfs
+fallback), and a Caffeine toggle. Fan Auto/Full blast/Manual controls are shown
+automatically on supported ThinkPad (`thinkpad_acpi`) and hwmon (`dell_smm`,
+`gpdfan`) hardware; disable them with **Show fan controls** in
+**Settings → Plugins → Battery Icon**.
 An optional configurable TDP slider is available on supported AMD systems with
 `ryzenadj`; enable it with **Show TDP control** and set its bounds with the TDP
 minimum and maximum settings. Changing the limit authenticates through

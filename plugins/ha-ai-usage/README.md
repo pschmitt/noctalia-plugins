@@ -4,7 +4,7 @@ Home Assistant-backed AI plan usage for the Noctalia bar and an attached detail 
 
 | Bar | Panel |
 | --- | --- |
-| ![Bar widget showing two accounts, each with a stacked session/weekly progress bar.](./screenshots/bar.png) | ![Detail panel showing a Claude Pro account card with session and weekly usage bars.](./screenshots/panel.png) |
+| ![Claude, Codex and Copilot icons, each with a usage bar.](./screenshots/bar.png) | ![Usage panel with Claude, Codex, GitHub Copilot and Google Antigravity quotas and reset times.](./screenshots/panel.png) |
 
 ## Discovery
 
@@ -47,7 +47,7 @@ Reset times support relative countdowns and three configurable local-date format
 
 ## Network and privacy
 
-One authenticated `POST /api/template` request runs at the configured refresh interval (60 seconds by default). Home Assistant filters the active metric set server-side before returning it, and no provider endpoint is contacted from the desktop. The data remains in Noctalia's in-memory plugin state and is not written to disk.
+On each refresh (every 60 seconds by default), the service queries Home Assistant's config-entry list once per supported integration domain (`GET /api/config/config_entries/entry?domain=...`) to discover loaded and faulted instances, followed by one authenticated `POST /api/template` request for the active quota metrics. Home Assistant filters the active metric set server-side before returning it, and no provider endpoint is contacted from the desktop. The data remains in Noctalia's in-memory plugin state and is not written to disk.
 
 ## IPC
 
@@ -57,19 +57,4 @@ noctalia msg plugin pschmitt/ha-ai-usage:poller all refresh
 
 ## The reset-countdown rings
 
-Noctalia's Luau UI has no circular progress control, so each card's countdown
-ring is an image. It is an SVG — two stroked circles and a dash offset —
-written by `ring.luau` into the plugin's data dir and handed to `ui.image` as a
-path. Files are namespaced by the build's output hash and bucketed to 2% of the
-window, and stale generations are pruned on load.
-
-It used to be a PNG drawn by ImageMagick, which was the wrong tool twice over.
-The shape is parametric, so rasterising it needed a filled wedge, an inner
-circle punched out with `DstOut` and two hand-placed discs to fake what
-`stroke-linecap="round"` says in a word. Worse, a subprocess is asynchronous:
-the panel asked for a ring, got nothing that frame, and drew a placeholder
-glyph. Since the file a row needs drifts with time (a 5h window changes bucket
-every ~6 minutes), a panel opened and dismissed within a second routinely
-showed placeholders instead of rings. `noctalia.writeFile` is synchronous, so
-the path now exists before the render that needs it, and the plugin needs no
-ImageMagick at all.
+Each card's countdown ring is rendered with Noctalia's native GPU `ui.ring` control, warming up from the normal color through the warning and critical bands as the quota window approaches its reset. No ring images are generated or cached on disk.

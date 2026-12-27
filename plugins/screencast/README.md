@@ -4,9 +4,9 @@
 bar while a portal-based screen share is live. Its tooltip names the PipeWire
 client(s) attached to the portal stream.
 
-| Bar (while sharing) | Panel |
+| Bar | Panel |
 | --- | --- |
-| ![Red pulsing REC dot and label in the bar.](./screenshots/bar.png) | ![Current Screencast panel showing no active screen share, no PipeWire clients, and a Stop sharing button.](./screenshots/panel.png) |
+| ![Red REC dot and label in the bar.](./screenshots/bar.png) | ![Screencast panel showing that Firefox shares the screen, with a Stop sharing button.](./screenshots/panel.png) |
 
 The bar widget renders nothing at all (`barWidget.setVisible(false)`) when no
 portal capture is active -- there's no idle icon to screenshot.

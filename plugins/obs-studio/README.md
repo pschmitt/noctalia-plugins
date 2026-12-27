@@ -2,6 +2,10 @@
 
 Current scene, recording/streaming/virtual-camera status, and quick actions for OBS Studio in the Noctalia bar, plus a scene switcher and quick-actions panel.
 
+| Bar | Panel |
+| --- | --- |
+| ![OBS icon, recording dot and current scene in the bar.](./screenshots/bar.png) | ![OBS panel with scene switcher, recording controls, preview and quick actions.](./screenshots/panel.png) |
+
 ## Why this exists
 
 There is no OBS Studio integration among Noctalia's official/community plugins. This one is deliberately built on top of `obs-cli` rather than reimplementing obs-websocket access in Luau:
@@ -13,7 +17,7 @@ Both are invoked through Noctalia's argument-array `runAsync()`, so scene names 
 
 ## Settings
 
-**Host**, **Port**, and **Password file** configure the obs-websocket connection `obs-cli` uses directly. The password file is read only at request time, the same sops-nix runtime-secret pattern `pschmitt/ha`'s `server_file`/`token_file` use; left at its default (`~/.config/obs-studio/obs-websocket.password`), it is suitable for the host's OBS tooling too, so most hosts need no change here. Leave it empty for an unauthenticated obs-websocket server.
+**Host**, **Port**, and **Password file** configure the obs-websocket connection `obs-cli` uses directly. The password file is read asynchronously and cached in memory (with config/resume invalidation), following the sops-nix runtime-secret pattern `pschmitt/ha`'s `server_file`/`token_file` use; left at its default (`~/.config/obs-studio/obs-websocket.password`), it is suitable for the host's OBS tooling too, so most hosts need no change here. Leave it empty for an unauthenticated obs-websocket server.
 
 **Microphone input name** targets one obs-websocket input for mute status/toggling (`obs-cli input toggle-mute/is-muted`). Leave it empty to disable the built-in microphone toggle; host-specific mute helpers belong in a custom `command: [...]` button.
 
@@ -21,7 +25,7 @@ Both are invoked through Noctalia's argument-array `runAsync()`, so scene names 
 
 **Panel: Show scene selector / recording button / streaming button / virtual camera button / microphone button / custom buttons** each toggle one element of the panel's top row (or the custom-buttons section) independently — hide whichever you don't use. **Custom button columns** (default 2) controls the custom-buttons grid width; a label too long for its column is truncated with an ellipsis (a fixed, conservative character budget per column count — Noctalia's plugin scripting bridge has no way to cap a button's own label width, so this happens to the string itself rather than at render time). Prefer a short label over relying on this if you want full control over where it breaks.
 
-**Launch command** is what runs when OBS isn't reachable and you (or a bar/panel action bound to **Start OBS**) ask to start it — split on whitespace into an argument array, no shell. Defaults to the plain `obs` binary; point it at `gtk-launch <desktop-entry-id>` to launch a specific `.desktop` entry (e.g. one with custom flags) instead. It's run inside its own `systemd-run --user --scope`, not as a direct child of Noctalia's service: without that, OBS would sit in `noctalia.service`'s own cgroup and get killed along with everything else in it on the service's next restart (e.g. every `home-manager switch`), rather than staying up independently. Since a directly-launched `obs` process blocks for as long as OBS stays open, this plugin doesn't wait on it to refresh status. Instead, it polls once a second for up to 30 seconds after a launch (rather than waiting out a possibly much longer **Refresh interval**), until the connection comes up or that window runs out, then reverts to the configured interval either way.
+**Launch command** is what runs when OBS isn't reachable and you (or a bar/panel action bound to **Start OBS**) ask to start it — split on whitespace into an argument array, no shell. Defaults to the plain `obs` binary; point it at `gtk-launch <desktop-entry-id>` to launch a specific `.desktop` entry (e.g. one with custom flags) instead. It is launched detached via a transient `systemd-run --user --collect` service unit, not as a direct child of `noctalia.service`: OBS survives `noctalia.service` restarts (e.g. `home-manager switch`) and is never killed by Noctalia's command timeout. After a launch, the service polls once a second for up to 30 seconds until the connection comes up, then returns to the configured **Refresh interval** (and backs off while disconnected). Panel-only queries (scene list, custom button filter states, and scene screenshots) only run while the panel is open.
 
 ## Panel
 
@@ -66,7 +70,7 @@ buttons:
     command: [/home/me/bin/my-obs-script.sh, --flag]
 ```
 
-Each button needs a `label` and, optionally, an `icon` (a Tabler glyph name; defaults to `player-play`) and `bg`/`fg` (hex colors for its background/text — a plain `ui.button` only offers theme variants for its background, not an arbitrary color, so a button with either set renders as a colored backdrop with a real button on top handling the click and tinting the text/glyph). Exactly one action is used per button, checked in this order:
+Each button needs a `label` and, optionally, an `icon` (a Tabler glyph name; defaults to `player-play`) and `bg`/`fg` (hex colors for its background/text — buttons with custom `bg`/`fg` render as a styled clickable row with the glyph and label tinted to `fg`). Exactly one action is used per button, checked in this order:
 
 - `filter_source: <source>` + `filter_name: <filter>` (+ optional `filter_action: toggle|enable|disable`, default `toggle`) — flips a source filter/effect directly via `obs-cli filter <action> <source> <filter>`. Its current on/off state is polled alongside everything else.
 - `state_filter_source: <source>` + `state_filter_name: <filter>` — polls a filter's state for a button whose action is supplied another way, such as `command: [obs-control, toggle-freeze]`. This lets a host-specific command retain its own OSD/side effects while the panel still shows the OBS filter state.

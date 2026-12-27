@@ -1,14 +1,14 @@
 # Fan Control
 
 A fan monitor and manual speed control for **Noctalia v5**. The bar widget
-shows the current fan RPM and turns a warning color when the fan is at full
-speed or a manual level. Clicking it opens a panel with Auto/Full buttons, a
-manual speed slider, the system load average for the 1, 5, and 15 minute
-windows, and a 1-minute load trend graph — no root needed at runtime.
+shows the current fan RPM (or temperature) and turns a warning color when the
+fan is at full speed or a manual level. Clicking it opens a panel with
+Auto/Full/Manual segmented controls, per-fan manual speed sliders, live
+temperature, and the 1/5/15-minute load averages — no root needed at runtime.
 
-| Bar | Panel (Auto mode) |
+| Bar | Panel |
 | --- | --- |
-| ![Fan glyph icon in the bar.](./screenshots/bar.png) | ![Fan control panel showing 1932 RPM, temperature, and load average.](./screenshots/panel.png) |
+| ![Fan glyph and 2480 RPM in the bar.](./screenshots/bar.png) | ![Fan control panel showing 2480 RPM, a manual speed slider, temperature and load average.](./screenshots/panel.png) |
 
 > Fork of [piero-93/thinkpad-fan](https://github.com/noctalia-dev/community-plugins/tree/main/thinkpad-fan),
 > generalized past `thinkpad_acpi` to also drive any fan exposed through the
@@ -36,12 +36,14 @@ driven and reported as one unit.
 Manifest id `pschmitt/fan-control`. Three entries share one state snapshot (no
 Lua memory is shared between them):
 
-- `service` — headless: detects the backend, polls fan speed(s) and the
-  thermal zone, and performs the writes.
-- `widget` — the bar widget: fan glyph + `NNNN RPM`, tinted by status. Click it
-  to open the panel.
-- `panel` — the control surface: Auto / Full buttons, and a manual speed
-  slider. Toggle it from a keybind with:
+- `service` — headless: detects the backend, polls fan speed(s) and telemetry
+  using `noctalia.readFileAsync` and `noctalia.systemStats()`, and performs
+  writes.
+- `widget` — the bar widget: fan glyph + `NNNN RPM`, tinted by status, with
+  OSD feedback on scroll and mode cycle.
+- `panel` — the control surface: spinning fan glyph, Auto/Full/Manual
+  segmented selector, manual speed slider(s), temperature, load average, and
+  plugin settings button. Toggle it from a keybind with:
 
   ```sh
   noctalia msg panel-toggle pschmitt/fan-control:panel
@@ -50,9 +52,9 @@ Lua memory is shared between them):
 ## Features
 
 - **Live RPM** in the bar, with a tooltip showing speed, mode, and
-  temperature (and per-fan RPM breakdown, for multi-channel hwmon chips).
+  temperature (and fan count for multi-channel hwmon chips).
 - **Status coloring** — the widget turns red at full speed and uses the
-  accent color under manual control.
+  accent color under manual control (or colors by temperature/RPM threshold).
 - **Manual control** — Auto, Full (uncapped/no software limit), or a 0–100%
   slider. Entering Manual preserves the current hwmon PWM duty where it is
   observable; controllers that cannot report it start at 50%. On
@@ -64,7 +66,8 @@ Lua memory is shared between them):
   temperature readouts, replaces direct PWM controls with Power saver,
   Balanced, and Performance controls, and leaves the widget's non-panel
   actions disabled.
-- **Temperature readout** from a configurable thermal zone.
+- **Temperature and load readout** via Noctalia's system monitor with
+  configurable thermal-zone and `/proc/loadavg` fallbacks.
 
 ## Requirements
 
@@ -72,9 +75,10 @@ Lua memory is shared between them):
   (loaded with `fan_control=1`, see Setup), or a machine exposing a supported
   hwmon PWM chip (`dell_smm`, `gpdfan`, or one named via the "Extra hwmon
   chip name" setting).
-- The service reads and writes those files through a shell, so `sh` and `cat`
-  must be on `PATH`. Both ship with every distro (coreutils and the system
-  shell); there is nothing to install.
+- Reads use `noctalia.readFileAsync` and `noctalia.systemStats()` with zero
+  subprocess spawns. Writes use `/bin/sh` with positional parameters (no shell
+  interpolation). Alternate mode additionally uses `busctl` /
+  `powerprofilesctl`.
 - The bundled setup script additionally uses `sudo`, `bash`, `dirname`,
   `getent`, `groupadd`, `usermod`, `chgrp`, `chmod`, `udevadm` — all part of
   coreutils, shadow-utils, and systemd/udev.
@@ -158,13 +162,16 @@ noctalia msg plugins enable pschmitt/fan-control
 | Show units in bar | bool | `true` | Show "RPM"/"°C" next to the number in the bar |
 | Bar icon | select | `fan` | Fan or thermometer glyph for the bar widget |
 | Alternate mode | bool | `false` | For power-profile-controlled hosts; replaces direct fan writes with power-profiles-daemon controls while retaining RPM/temperature reporting |
+| Enable animations | bool | `true` | Rotate the panel header fan icon proportionally to RPM |
 | Speed step (%) | int | `10` | Slider granularity, and the increase/decrease actions' step |
+| Idle poll interval (s) | int | `10` | Background polling interval while the panel is closed (2.5 s while open) |
 | Left/Right/Middle click, Scroll up/down | select | see below | Action for each input: open panel, cycle Auto→Full→Manual, increase/decrease speed, or nothing. Defaults: left=panel, right=cycle_mode, scroll up=increase, scroll down=decrease, middle=none |
 | Colorize icon / Colorize text | bool | `true` | Whether the icon/text are tinted at all |
 | Color by | select | `mode` | What decides the tint: Mode (Auto/Manual/Full), Temperature threshold, or Fan-speed threshold |
-| Auto/Manual/Full color | color | (empty → theme default) | Used when Color by = Mode |
-| Low/Mid/High temperature threshold + color | int / color | `60`/`80` °C, (empty → theme default) | Used when Color by = Temperature |
-| Low/Mid/High fan-speed threshold + color | int / color | `2000`/`4000` RPM, (empty → theme default) | Used when Color by = Fan speed |
+| Auto/Manual/Full color | color | theme default | Used when Color by = Mode |
+| High load color | color | `error` | Used for load-average values exceeding the host CPU count |
+| Low/Mid/High temperature threshold + color | int / color | `60`/`80` °C | Used when Color by = Temperature |
+| Low/Mid/High fan-speed threshold + color | int / color | `2000`/`4000` RPM | Used when Color by = Fan speed |
 | Thermal zone | string | `thermal_zone0` | sysfs thermal zone for the temperature |
 | Extra hwmon chip name | string | (empty) | Additional `/sys/class/hwmon/hwmon*/name` to treat as a controllable fan, alongside the built-in `dell_smm`/`gpdfan` |
 
@@ -172,29 +179,23 @@ noctalia msg plugins enable pschmitt/fan-control
 
 For review transparency (this plugin is trusted, unsandboxed Luau):
 
-- **Reads**, every 2.5 s: `/proc/acpi/ibm/fan` (thinkpad backend) or each
-  detected hwmon channel's `pwmN`/`pwmN_enable`/`fanN_input` (hwmon backend),
-  plus `/sys/class/thermal/<zone>/temp`. The read goes through
-  `noctalia.runAsync`, which executes via `/bin/sh -c`, so each poll spawns a
-  shell and a handful of `cat`s. All paths are shell-quoted, and the
-  configurable thermal zone / extra hwmon name are reduced to a single path
-  segment / compared verbatim before use.
-- **Backend detection** runs once per load: a shell scan of
-  `/sys/class/hwmon/hwmon*/name` against the built-in and configured chip
-  names, entirely read-only.
-- **Writes**, only when Alternate mode is disabled and you pick Auto/Full or drag
-  the slider in the panel:
-  `level <value>` to `/proc/acpi/ibm/fan` (thinkpad), or `2` (auto) / `1`
-  (manual) to `pwmN_enable` and a `0`–`255` value to `pwmN` (hwmon) — Full is
-  manual PWM `255`, avoiding `pwmN_enable = 0`, which some drivers (including
-  `dell-smm-hwmon`) reject. The writes go through the same shell. All values
-  are computed internally (clamped to their valid ranges) before reaching the
-  command, never passed through from arbitrary input.
-- **No network access**, and no commands beyond the shell, `cat`, and the
-  redirects described above.
+- **Reads** (every `poll_interval` while closed, 2.5 s while open): reads
+  `/proc/acpi/ibm/fan` (thinkpad) or each detected hwmon channel's
+  `pwmN`/`pwmN_enable`/`fanN_input` via `noctalia.readFileAsync`, plus
+  temperature and load averages via `noctalia.systemStats()` (with async
+  sysfs/procfs fallback). No subprocesses are spawned for reads.
+- **Backend detection** runs once per load (or on settings change) via
+  `noctalia.listDir` + `noctalia.readFileAsync`, comparing `hwmon_name`
+  verbatim in Luau without invoking a shell.
+- **Writes**, only when Alternate mode is disabled and you pick
+  Auto/Full/Manual or drag the slider: writes `level <value>` to
+  `/proc/acpi/ibm/fan` (thinkpad) or `2` (auto) / `1` (manual) to `pwmN_enable`
+  and `0`–`255` to `pwmN` (hwmon) using argv `/bin/sh -c` with positional
+  parameters — zero shell interpolation.
+- **No network access**.
 - The **setup script** is never invoked by the plugin; you run it yourself
   with `sudo`. Its system changes are listed in Setup above.
 
 ## License
 
-GPL-3.0, inherited from the original `piero-93/thinkpad-fan`.
+GPL-3.0-only, inherited from the original `piero-93/thinkpad-fan`.

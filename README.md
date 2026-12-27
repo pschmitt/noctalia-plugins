@@ -12,6 +12,7 @@ Personal [Noctalia](https://github.com/noctalia-dev/noctalia) plugins by
 | Plugin | Description |
 | --- | --- |
 | [`pschmitt/battery-icon`](./plugins/battery-icon) | Android-inspired battery indicator with percentage, charging state, optional sounds, and configurable power controls. |
+| [`pschmitt/duo-status`](./plugins/duo-status) | iPhone Duo-inspired circular battery & Wi-Fi indicator with power profiles and inline Wi-Fi switcher. |
 | [`pschmitt/fan-control`](./plugins/fan-control) | Fan RPM indicator with manual speed control and a load-average panel. |
 | [`pschmitt/feierabend`](./plugins/feierabend) | End-of-workday reminder and status widget. |
 | [`pschmitt/ha-ai-usage`](./plugins/ha-ai-usage) | Dynamically discovered AI plan quotas (Claude, Codex, Copilot, Gemini) sourced from Home Assistant. |
@@ -23,6 +24,7 @@ Personal [Noctalia](https://github.com/noctalia-dev/noctalia) plugins by
 | [`pschmitt/screencast`](./plugins/screencast) | Red `REC` indicator while a portal screencast is active. |
 | [`pschmitt/syncthing`](./plugins/syncthing) | Syncthing status, controls, launcher provider, shortcut, and desktop widget. |
 | [`pschmitt/timewarrior`](./plugins/timewarrior) | Current Timewarrior task duration and detail panel. |
+| [`pschmitt/touch-keyboard`](./plugins/touch-keyboard) | Touch-friendly on-screen keyboard toggle for Squeekboard. |
 
 The detail panels, as actually rendered:
 
@@ -34,6 +36,12 @@ Run `nix flake check` to validate every plugin. It checks Noctalia's plugin
 settings lint, TOML manifests, translation JSON, screenshot image integrity,
 and the packaged plugin set. GitHub Actions runs it on pushes and pull
 requests.
+
+`nix run .#screenshots` regenerates every screenshot in this repository. It
+starts Noctalia in a headless Wayland session with mocked services and made-up
+data, so it needs no running desktop and shows nothing personal. It ends with a
+list of the plugin problems Noctalia logged. Use `--only ha,syncthing` for some
+plugins and `--help` for the other options.
 
 ## Nix usage
 
