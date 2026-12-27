@@ -10,6 +10,7 @@ local M = {}
 
 local HEIGHT = 160
 local COMPACT_HEIGHT = 52
+local COMPACT_STRIP = 3
 local COVER_FOOTER = 54
 local ICON_SIZE = 30
 
@@ -268,10 +269,10 @@ function M.light(entity, width, ctx)
     valueY = math.min(valueY, height - extent - 27)
   end
 
-  -- Everything readable, drawn once on the tile and once inside the fill.
-  local function face(main, soft, dy)
+  -- Everything readable. Large tiles draw it a second time inside the fill.
+  local function face(main, soft, dy, iconColor)
     local layers = {
-      icon("toggle", toggleAt.x, toggleAt.y + dy, glyph, main),
+      icon("toggle", toggleAt.x, toggleAt.y + dy, glyph, iconColor),
       icon("menu", menuAt.x, menuAt.y + dy, "dots-vertical", main),
     }
     if compact then
@@ -284,15 +285,24 @@ function M.light(entity, width, ctx)
     return layers
   end
 
-  local layers = face("on_surface", SOFT_TEXT, 0)
-  if level > 0 then
+  local layers = face("on_surface", SOFT_TEXT, 0, compact and level > 0 and color or "on_surface")
+  if level > 0 and compact then
+    -- Some level always ends inside the name here, so the fill is only a tint
+    -- that light text stays readable on, with the full color along the bottom.
+    local tint = roundedFill(width, height, color)
+    tint.props.opacity = 0.28
+    local strip = roundedFill(width, height, color)
+    strip.y = COMPACT_STRIP - height
+    table.insert(layers, 1, window("lit", 0, 0, extent, height, { tint }))
+    table.insert(layers, 2, window("strip", 0, height - COMPACT_STRIP, extent, COMPACT_STRIP, { strip }))
+  elseif level > 0 then
     local ink = inkOn(color)
-    local top = compact and 0 or height - extent
-    local lit = face(ink, ink, -top)
+    local top = height - extent
+    local lit = face(ink, ink, -top, ink)
     local fill = roundedFill(width, height, color)
     fill.y = -top
     table.insert(lit, 1, fill)
-    layers[#layers + 1] = window("lit", 0, top, compact and extent or width, compact and height or extent, lit)
+    layers[#layers + 1] = window("lit", 0, top, width, extent, lit)
   end
   if not unavailable then
     if dimmable then
