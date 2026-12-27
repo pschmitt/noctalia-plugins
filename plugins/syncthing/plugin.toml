@@ -7,7 +7,7 @@
 
 id = "pschmitt/syncthing"
 name = "Syncthing"
-version = "2.7.0"
+version = "2.8.0"
 plugin_api = 63
 author = "pschmitt (fork of Marco Ziliani's rylos/syncthing)"
 license = "MIT"

@@ -18,6 +18,7 @@ local isOpen = false
 local cmdNonce = 0
 -- Active view: "folders" | "devices" | "folder" | "device"
 local view = "folders"
+local devicesVisible = false
 local selectedFolderId = nil
 local selectedDeviceId = nil
 local folderDetail = nil
@@ -93,7 +94,8 @@ local function selectedDevice()
 end
 
 local function deviceSyncing(device)
-  return device.connected and not device.paused and (device.completion or 100) < 100
+  local completion = device.completion or -1
+  return device.connected and not device.paused and completion >= 0 and completion < 100
 end
 
 local function deviceState(device)
@@ -716,6 +718,9 @@ local function deviceSyncStatusText(device, syncing)
   if not device.connected then
     return tr("device.disconnected")
   end
+  if (device.completion or -1) < 0 then
+    return tr("device.connected")
+  end
   return syncing and tr("device.syncing") or tr("device.up-to-date")
 end
 
@@ -1144,7 +1149,21 @@ local function folderList()
   return ui.scroll({ gap = 6, flexGrow = 1 }, rows)
 end
 
+-- Tells the service whether per-device progress is on screen. It is expensive
+-- for Syncthing, so nobody asks for it otherwise.
+local function updateDevicesVisible()
+  local visible = isOpen and (view == "devices" or view == "device")
+  if visible ~= devicesVisible then
+    devicesVisible = visible
+    noctalia.state.set("st.devices-visible", visible)
+    if visible then
+      sendCmd("refresh")
+    end
+  end
+end
+
 render = function()
+  updateDevicesVisible()
   if not isOpen then
     return
   end
@@ -1305,6 +1324,7 @@ function onClose()
   folderDetailLoading = false
   deviceQr = nil
   deviceQrLoading = false
+  render()
 end
 
 function onOpenGui()

@@ -122,6 +122,8 @@ local actionNonce = 0
 -- (see completionIsStale). Dropped whenever the device disconnects.
 local completionCache = {}
 local COMPLETION_MAX_AGE_MS = 300000
+-- Even a device that is syncing is not asked again sooner than this.
+local COMPLETION_MIN_AGE_MS = 180000
 -- The device whose completion is being asked (one at a time, it is expensive),
 -- and the earliest time to ask again after a request failed. On a busy or large database that endpoint can hang
 -- past Noctalia's 30 s HTTP timeout, so nothing may wait for it.
@@ -641,6 +643,9 @@ local function completionIsStale(cached, traffic)
   if not cached then
     return true
   end
+  if noctalia.nowMs() - cached.at < COMPLETION_MIN_AGE_MS then
+    return false
+  end
   if cached.completion < 100 or cached.needItems > 0 then
     return true
   end
@@ -652,10 +657,13 @@ local function completionIsStale(cached, traffic)
 end
 
 -- Third-and-a-half stage: per-device completion, then on to folder statuses.
--- The snapshot uses the cached answers (or keeps the completion=100 default);
--- stale ones are refreshed in the background for the next poll.
+-- The snapshot uses the cached answers (or keeps completion=-1, unknown); stale
+-- ones are refreshed in the background for the next poll, but only while the
+-- panel shows devices: nothing else displays them, and on a folder with
+-- hundreds of thousands of files one answer costs Syncthing seconds of CPU.
 local function fetchDeviceCompletions(snapshot, monitoredFolders, generation, deviceTraffic)
   local seen = {}
+  local wanted = noctalia.state.get("st.devices-visible") == true
   for _, device in snapshot.devicesList do
     if device.isSelf or not device.connected or device.paused then
       continue
@@ -669,7 +677,8 @@ local function fetchDeviceCompletions(snapshot, monitoredFolders, generation, de
       device.needItems = cached.needItems
     end
     if
-      completionIsStale(cached, traffic)
+      wanted
+      and completionIsStale(cached, traffic)
       and completionPending == nil
       and noctalia.nowMs() >= (completionRetryAt[id] or 0)
     then
@@ -792,7 +801,7 @@ local function fetchCore(generation)
           address = trim(info.address),
           version = trim(info.clientVersion),
           connType = connectionType(info),
-          completion = 100,
+          completion = -1,
           needItems = 0,
         })
       end

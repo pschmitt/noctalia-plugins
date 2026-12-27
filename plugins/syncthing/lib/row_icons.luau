@@ -74,6 +74,9 @@ function M.device(device, syncing)
   if syncing then
     return "refresh" -- fa-sync-alt, same glyph as a syncing folder
   end
+  if (device.completion or -1) < 0 then
+    return "plug-connected" -- connected, progress not known yet
+  end
   return "check" -- fa-check ("Up to Date")
 end
 
@@ -96,7 +99,7 @@ function M.deviceColor(device, fallback, syncing)
   if not device.connected then
     return M.POWER_COLOR
   end
-  if syncing then
+  if syncing or (device.completion or -1) < 0 then
     return fallback
   end
   return M.CHECK_COLOR
