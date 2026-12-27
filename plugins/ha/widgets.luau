@@ -8,20 +8,31 @@ local shared = require("./shared.luau")
 
 local M = {}
 
-M.HEIGHT = 160
+local HEIGHT = 160
+local COMPACT_HEIGHT = 52
+local COVER_FOOTER = 54
+local ICON_SIZE = 30
 M.GAP = 8
 
 -- Panel content width: 420 minus the host's and the panel's own padding and
 -- the scrollbar gutter.
-local CONTENT_WIDTH = 348
+M.CONTENT_WIDTH = 348
 local TILE_RADIUS = 14
 local TILE_FILL = "surface_container/0.58"
 local CLEAR = "#00000000"
+local SOFT_TEXT = "on_surface/0.78"
 -- Slider geometry of the host: the track is inset by this much on both ends,
 -- and "lg" is the tallest named control size.
 local SLIDER_INSET = 2
 local SLIDER_HEIGHT = 44
 M.LEVEL_STEP = 5
+
+-- Compact mode draws slim tiles that are dragged sideways. rows() updates it.
+local compact = false
+
+function M.isCompact()
+  return noctalia.getConfig("panel_compact") == true
+end
 
 -- Covers whose device class looks like a window covering. Garage doors, gates
 -- and doors keep the plain card.
@@ -34,19 +45,22 @@ function M.supports(entity)
   return domain == "light" or domain == "climate"
 end
 
--- Three per row, but never a single tile alone in the last row.
+-- Three per row, but never a single tile alone in the last row. Slim tiles go
+-- in pairs, and a last one takes the whole row.
 local function rowSizes(count)
   local sizes = {}
   while count > 0 do
-    local size = (count == 4 or count == 2) and 2 or math.min(3, count)
+    local size = compact and math.min(2, count) or (count == 4 or count == 2) and 2 or math.min(3, count)
     sizes[#sizes + 1] = size
     count -= size
   end
   return sizes
 end
 
-local function tileWidth(perRow)
-  return math.floor((CONTENT_WIDTH - M.GAP * (perRow - 1)) / perRow)
+-- The first tiles take the pixels that do not divide evenly.
+local function tileWidth(perRow, index)
+  local total = M.CONTENT_WIDTH - M.GAP * (perRow - 1)
+  return math.floor(total / perRow) + (index <= total % perRow and 1 or 0)
 end
 
 function M.roundLevel(value)
@@ -93,9 +107,9 @@ local function stack(props, layers)
   return ui.column(props, children)
 end
 
--- An invisible slider turned upright over the given area. Up is more.
-local function verticalSlider(area, slider)
-  local length = area.height + SLIDER_INSET * 2
+-- An invisible slider over the given area: upright (up is more) or lying down.
+local function dragArea(area, slider, upright)
+  local length = (upright and area.height or area.width) + SLIDER_INSET * 2
   return {
     id = "slider",
     x = area.x + (area.width - length) / 2,
@@ -110,12 +124,18 @@ local function verticalSlider(area, slider)
       width = length,
       controlSize = "lg",
       opacity = 0,
-      rotation = -90,
-      scaleY = area.width / SLIDER_HEIGHT,
+      rotation = upright and -90 or 0,
+      scaleY = (upright and area.width or area.height) / SLIDER_HEIGHT,
       onChange = slider.onChange,
       onDragEnd = slider.onDragEnd,
     },
   }
+end
+
+-- Shows only this part of its layers. The host cannot round single corners or
+-- change a text's color halfway, but a clipped full-size copy can do both.
+local function window(id, x, y, width, height, layers)
+  return { id = id, x = x, y = y, height = height, build = stack, props = { width = width, height = height }, children = layers }
 end
 
 -- A label sizes itself by its text, which would shift the layers after it and
@@ -134,47 +154,82 @@ local function text(id, x, y, width, height, props, justify)
   }
 end
 
--- The host colors a button's own glyph by its variant, which is unreadable on
--- a lit lamp. So the glyph is a layer below a button that only adds its hover
--- tint.
-local function addIconButton(layers, id, x, y, glyph, color, props)
-  layers[#layers + 1] = {
+local function valueText(x, y, width, value, color)
+  return text("value", x, y, width, 26, { text = value, fontSize = #value * 12 > width and 15 or 20, fontWeight = "bold", color = color })
+end
+
+local function nameText(x, y, width, entity, color, justify)
+  return text("name", x, y, width, 18, { text = entity.name or entity.entity_id, fontSize = 12, fontWeight = "medium", color = color }, justify)
+end
+
+local function icon(id, x, y, name, color)
+  return {
     id = id .. "-glyph",
     x = x,
     y = y,
-    height = 30,
+    height = ICON_SIZE,
     build = ui.row,
-    props = { width = 30, height = 30, justify = "center", align = "center" },
-    children = { ui.glyph({ name = glyph, size = 18, color = color }) },
+    props = { width = ICON_SIZE, height = ICON_SIZE, justify = "center", align = "center" },
+    children = { ui.glyph({ name = name, size = 18, color = color }) },
   }
-  -- Needs some content; its own copy of the glyph is too small to see.
-  props.glyph = glyph
-  props.glyphSize = 1
-  props.variant = "ghost"
-  props.width = 30
-  props.height = 30
-  props.opacity = 0.35
-  layers[#layers + 1] = { id = id, x = x, y = y, height = 30, build = ui.button, props = props }
 end
 
-local function addMenuButton(layers, x, y, color, ctx)
-  addIconButton(layers, "menu", x, y, "dots-vertical", color, {
+-- The host colors a button's own glyph by its variant, which is unreadable on
+-- a lit lamp. So icon() draws the glyph and this button above it only adds the
+-- click and a hover tint.
+local function iconButton(id, x, y, props)
+  -- Needs some content; this one is too small to see.
+  props.glyph = "point"
+  props.glyphSize = 1
+  props.variant = "ghost"
+  props.width = ICON_SIZE
+  props.height = ICON_SIZE
+  props.opacity = 0.35
+  return { id = id, x = x, y = y, height = ICON_SIZE, build = ui.button, props = props }
+end
+
+local function menuButton(x, y, ctx)
+  return iconButton("menu", x, y, {
     tooltip = "Details (right-click for menu)",
     onClick = ctx.openDetails,
     onRightClick = ctx.openMenu,
   })
 end
 
-local function tileProps(entity, width, ctx)
+local function powerButton(id, x, y, ctx)
+  return iconButton(id, x, y, {
+    tooltip = ctx.on and "Turn off" or "Turn on",
+    enabled = ctx.busyGlyph == nil,
+    onClick = ctx.toggle,
+    onRightClick = ctx.openMenu,
+  })
+end
+
+local function clickArea(id, x, y, width, height, tooltip, onClick)
   return {
+    id = id,
+    x = x,
+    y = y,
+    height = height,
+    build = ui.box,
+    props = { width = width, height = height, fill = CLEAR, tooltip = tooltip, onClick = onClick },
+  }
+end
+
+local function roundedFill(width, height, color)
+  return { id = "fill", height = height, build = ui.box, props = { width = width, height = height, radius = TILE_RADIUS, fill = color } }
+end
+
+local function tile(width, ctx, layers)
+  return stack({
     key = ctx.key,
     width = width,
-    height = M.HEIGHT,
+    height = compact and COMPACT_HEIGHT or HEIGHT,
     radius = TILE_RADIUS,
     fill = TILE_FILL,
     border = ctx.selected and "primary" or "outline_variant/0",
     borderWidth = ctx.selected and 1 or 0,
-  }
+  }, layers)
 end
 
 -- Readable text color on top of a fill.
@@ -188,53 +243,89 @@ end
 -- ctx: key, selected, on, level (0-100), busyGlyph, slider (value and handlers),
 -- toggle, openDetails, openMenu
 function M.light(entity, width, ctx)
-  local height = M.HEIGHT
+  local height = compact and COMPACT_HEIGHT or HEIGHT
   local unavailable = shared.isUnavailable(entity.state)
   local dimmable = M.lightIsDimmable(entity)
   local level = (ctx.on and not unavailable) and (dimmable and ctx.level or 100) or 0
   local color = shared.iconColor({ entity_id = entity.entity_id, state = "on", rgb = entity.rgb, rgb_g = entity.rgb_g, rgb_b = entity.rgb_b })
-  local ink = inkOn(color)
-  -- Low levels keep a visible, fully rounded base.
-  local filled = level > 0 and math.max(TILE_RADIUS * 2, math.floor(height * level / 100 + 0.5)) or 0
-  local label = unavailable and "Unavailable" or (level == 0 and "Off" or (dimmable and (tostring(math.floor(level + 0.5)) .. "%") or "On"))
-  local bottomInk = filled >= 34 and ink or "on_surface"
-  local topInk = filled >= height - 14 and ink or "on_surface"
-  local muted = filled >= 34 and ink or "on_surface_variant"
+  local glyph = ctx.busyGlyph or shared.glyphFor("light", entity.icon, ctx.on and "on" or "off")
+  local value = unavailable and "Unavailable" or (level == 0 and "Off" or (dimmable and (tostring(math.floor(level + 0.5)) .. "%") or "On"))
+  local toggleAt = compact and { x = 6, y = 11 } or { x = 5, y = 5 }
+  local menuAt = compact and { x = width - 32, y = 11 } or { x = width - 33, y = 5 }
 
-  local layers = {
-    {
-      id = "fill",
-      y = height - filled,
-      height = filled,
-      build = ui.box,
-      props = { width = width, height = filled, radius = TILE_RADIUS, fill = filled > 0 and color or CLEAR },
-    },
-    text("value", 12, height - 46, width - 24, 22, { text = label, fontSize = unavailable and 12 or 17, fontWeight = "bold", color = bottomInk }),
-    text("name", 12, height - 24, width - 24, 16, { text = entity.name or entity.entity_id, fontSize = 11, color = muted }),
-  }
+  local extent = level > 0 and math.max(3, math.floor((compact and width or height) * level / 100 + 0.5)) or 0
+  -- The edge of a low fill would cut through the texts, so it lifts them.
+  local nameY, valueY = height - 26, height - 50
+  if extent > 8 and extent <= 18 then
+    nameY -= extent - 8
+    valueY -= extent - 8
+  elseif extent > 18 and extent < 50 then
+    valueY = math.min(valueY, height - extent - 27)
+  end
+
+  -- Everything readable, drawn once on the tile and once inside the fill.
+  local function face(main, soft, dy)
+    local layers = {
+      icon("toggle", toggleAt.x, toggleAt.y + dy, glyph, main),
+      icon("menu", menuAt.x, menuAt.y + dy, "dots-vertical", main),
+    }
+    if compact then
+      layers[3] = text("name", 42, 8 + dy, width - 76, 18, { text = entity.name or entity.entity_id, fontSize = 13, fontWeight = "semibold", color = main })
+      layers[4] = text("value", 42, 26 + dy, width - 76, 18, { text = value, fontSize = 12, fontWeight = "medium", color = soft })
+    else
+      layers[3] = valueText(12, valueY + dy, width - 24, value, main)
+      layers[4] = nameText(12, nameY + dy, width - 24, entity, soft)
+    end
+    return layers
+  end
+
+  local layers = face("on_surface", SOFT_TEXT, 0)
+  if level > 0 then
+    local ink = inkOn(color)
+    local top = compact and 0 or height - extent
+    local lit = face(ink, ink, -top)
+    local fill = roundedFill(width, height, color)
+    fill.y = -top
+    table.insert(lit, 1, fill)
+    layers[#layers + 1] = window("lit", 0, top, compact and extent or width, compact and height or extent, lit)
+  end
   if not unavailable then
     if dimmable then
-      layers[#layers + 1] = verticalSlider({ x = 0, y = 0, width = width, height = height }, ctx.slider)
+      layers[#layers + 1] = dragArea({ x = 0, y = 0, width = width, height = height }, ctx.slider, not compact)
     else
-      layers[#layers + 1] = {
-        id = "switch",
-        height = height,
-        build = ui.box,
-        props = { width = width, height = height, fill = CLEAR, onClick = ctx.toggle, tooltip = ctx.on and "Turn off" or "Turn on" },
-      }
+      layers[#layers + 1] = clickArea("switch", 0, 0, width, height, ctx.on and "Turn off" or "Turn on", ctx.toggle)
     end
-    addIconButton(layers, "toggle", 5, 5, ctx.busyGlyph or shared.glyphFor("light", entity.icon, ctx.on and "on" or "off"), topInk, {
-      tooltip = ctx.on and "Turn off" or "Turn on",
-      enabled = ctx.busyGlyph == nil,
-      onClick = ctx.toggle,
-      onRightClick = ctx.openMenu,
-    })
+    layers[#layers + 1] = powerButton("toggle", toggleAt.x, toggleAt.y, ctx)
   end
-  addMenuButton(layers, width - 33, 5, topInk, ctx)
-  return stack(tileProps(entity, width, ctx), layers)
+  layers[#layers + 1] = menuButton(menuAt.x, menuAt.y, ctx)
+  return tile(width, ctx, layers)
 end
 
-local ACTION_COLORS = { heating = "#ff8f75", preheating = "#ff8f75", cooling = "#7fb4ff" }
+local ACTION_COLORS = { heating = "#ff9b85", preheating = "#ff9b85", cooling = "#8fbcff" }
+
+-- The host's ring is a full circle starting at the top. Two turned ones make a
+-- dial that is open at the bottom.
+local function addDial(layers, x, y, size, thickness, progress, color)
+  for index, part in ipairs({ { 1, "outline_variant/0.7" }, { progress, color } }) do
+    layers[#layers + 1] = {
+      id = index == 1 and "track" or "dial",
+      x = x,
+      y = y,
+      height = size,
+      build = ui.ring,
+      props = {
+        width = size,
+        height = size,
+        progress = part[1] * 0.75,
+        thickness = thickness,
+        fill = part[2],
+        track = CLEAR,
+        rotation = -135,
+        opacity = part[1] > 0 and 1 or 0,
+      },
+    }
+  end
+end
 
 -- ctx: key, selected, on, target, busyGlyph, step(direction), toggle,
 -- openDetails, openMenu
@@ -248,46 +339,45 @@ function M.climate(entity, width, ctx)
   if target ~= nil and maximum > minimum then
     progress = math.max(0.02, math.min(1, (target - minimum) / (maximum - minimum)))
   end
-  local ringSize = 80
-  local ringX = math.floor((width - ringSize) / 2)
-  local buttonWidth = math.floor((width - 24 - 6) / 2)
+  local color = ACTION_COLORS[tostring(entity.hvac_action or "")] or "primary"
+  local targetText = target ~= nil and M.formatTemperature(target) or (active and "On" or (unavailable and "—" or "Off"))
   local current = tonumber(entity.current_temperature)
+  local currentText = unavailable and "Unavailable" or (current ~= nil and M.formatTemperature(current) or "")
+  local layers = {}
 
-  local layers = {
-    {
-      id = "ring",
-      x = ringX,
-      y = 10,
-      height = ringSize,
-      build = ui.ring,
-      props = {
-        width = ringSize,
-        height = ringSize,
-        progress = progress,
-        thickness = 7,
-        fill = ACTION_COLORS[tostring(entity.hvac_action or "")] or "primary",
-        track = "outline_variant/0.6",
-      },
-    },
-    text("target", ringX, 31, ringSize, 22, {
-      text = target ~= nil and M.formatTemperature(target) or (active and "On" or (unavailable and "—" or "Off")),
-      fontSize = 17,
-      fontWeight = "bold",
-      color = "on_surface",
-    }, "center"),
-    text("current", ringX, 53, ringSize, 16, {
-      text = current ~= nil and M.formatTemperature(current) or "",
-      fontSize = 11,
-      color = "on_surface_variant",
-    }, "center"),
-  }
+  if compact then
+    addDial(layers, 5, 5, 42, 4, progress, color)
+    layers[#layers + 1] = text("target", 5, 16, 42, 18, { text = targetText, fontSize = #targetText > 4 and 10 or 12, fontWeight = "bold", color = "on_surface" }, "center")
+    layers[#layers + 1] = text("name", 54, 8, width - 120, 18, { text = entity.name or entity.entity_id, fontSize = 13, fontWeight = "semibold", color = "on_surface" })
+    layers[#layers + 1] = text("current", 54, 26, width - 120, 18, { text = currentText, fontSize = 12, fontWeight = "medium", color = SOFT_TEXT })
+    layers[#layers + 1] = clickArea("menu", 5, 5, width - 70, 42, "Details", ctx.openDetails)
+    if target ~= nil then
+      for index, direction in ipairs({ -1, 1 }) do
+        local id = direction < 0 and "cooler" or "warmer"
+        local x = width - 64 + (index - 1) * ICON_SIZE
+        layers[#layers + 1] = icon(id, x, 11, direction < 0 and "minus" or "plus", "on_surface")
+        layers[#layers + 1] = iconButton(id, x, 11, {
+          tooltip = direction < 0 and "Cooler" or "Warmer",
+          onClick = function() ctx.step(direction) end,
+          onRightClick = ctx.openMenu,
+        })
+      end
+    elseif not unavailable then
+      layers[#layers + 1] = icon("power", width - 34, 11, ctx.busyGlyph or "power", ctx.on and "primary" or "on_surface")
+      layers[#layers + 1] = powerButton("power", width - 34, 11, ctx)
+    end
+    return tile(width, ctx, layers)
+  end
+
+  local size = 88
+  local x = math.floor((width - size) / 2)
+  local buttonWidth = math.floor((width - 24 - 6) / 2)
+  addDial(layers, x, 8, size, 8, progress, color)
+  layers[#layers + 1] = text("target", x, 32, size, 24, { text = targetText, fontSize = 19, fontWeight = "bold", color = "on_surface" }, "center")
+  layers[#layers + 1] = text("current", x, 55, size, 17, { text = unavailable and "" or currentText, fontSize = 12, fontWeight = "medium", color = SOFT_TEXT }, "center")
   if not unavailable then
-    addIconButton(layers, "power", 2, 2, ctx.busyGlyph or "power", ctx.on and "primary" or "on_surface_variant", {
-      tooltip = ctx.on and "Turn off" or "Turn on",
-      enabled = ctx.busyGlyph == nil,
-      onClick = ctx.toggle,
-      onRightClick = ctx.openMenu,
-    })
+    layers[#layers + 1] = icon("power", 2, 2, ctx.busyGlyph or "power", ctx.on and "primary" or SOFT_TEXT)
+    layers[#layers + 1] = powerButton("power", 2, 2, ctx)
   end
   for index, direction in ipairs({ -1, 1 }) do
     layers[#layers + 1] = {
@@ -299,7 +389,7 @@ function M.climate(entity, width, ctx)
       props = {
         -- A button with only a glyph would become a square.
         text = direction < 0 and "−" or "+",
-        fontSize = 16,
+        fontSize = 18,
         variant = "secondary",
         width = buttonWidth,
         height = 30,
@@ -310,13 +400,29 @@ function M.climate(entity, width, ctx)
       },
     }
   end
-  layers[#layers + 1] = text("name", 10, M.HEIGHT - 24, width - 20, 16, {
-    text = entity.name or entity.entity_id,
-    fontSize = 11,
-    color = "on_surface_variant",
-  }, "center")
-  addMenuButton(layers, width - 32, 2, "on_surface_variant", ctx)
-  return stack(tileProps(entity, width, ctx), layers)
+  layers[#layers + 1] = nameText(10, HEIGHT - 26, width - 20, entity, SOFT_TEXT, "center")
+  layers[#layers + 1] = icon("menu", width - 32, 2, "dots-vertical", SOFT_TEXT)
+  layers[#layers + 1] = menuButton(width - 32, 2, ctx)
+  return tile(width, ctx, layers)
+end
+
+-- The view with the blinds hanging `drop` pixels down. Both pictures have the
+-- full size and corners of their area; the blinds are cut off at their edge.
+local function addView(layers, x, y, width, height, radius, drop)
+  local function picture(id, path, fit)
+    return { id = id, height = height, build = ui.image, props = { path = path, width = width, height = height, radius = radius, fit = fit } }
+  end
+  local view = picture("view", "assets/window-view.svg", "cover")
+  view.x, view.y = x, y
+  layers[#layers + 1] = view
+  if drop <= 0 then return end
+  -- Less than the corner radius would show the rail outside of the corners.
+  drop = math.max(radius, math.floor(drop + 0.5))
+  local blinds = { picture("slats", "assets/window-slats.svg", "stretch") }
+  if drop < height then
+    blinds[2] = { id = "rail", y = drop - 3, height = 3, build = ui.box, props = { width = width, height = 3, fill = "#6f7288" } }
+  end
+  layers[#layers + 1] = window("blinds", x, y, width, drop, blinds)
 end
 
 -- ctx: key, selected, position (0 closed - 100 open), slider, command(name),
@@ -326,95 +432,95 @@ function M.cover(entity, width, ctx)
   local state = tostring(entity.state or ""):lower()
   local moving = state == "opening" or state == "closing"
   local position = tonumber(ctx.position) or (state == "closed" and 0 or 100)
-  local window = { x = 7, y = 7, width = width - 14, height = M.HEIGHT - 58 }
-  local label
+  local draggable = not unavailable and M.coverHasPosition(entity)
+  local value
   if unavailable then
-    label = "Unavailable"
+    value = "Unavailable"
   elseif moving then
-    label = state == "opening" and "Opening" or "Closing"
+    value = state == "opening" and "Opening" or "Closing"
   elseif position <= 0 then
-    label = "Closed"
+    value = "Closed"
   elseif position >= 100 then
-    label = "Open"
+    value = "Open"
   else
-    label = tostring(math.floor(position + 0.5)) .. "%"
+    value = tostring(math.floor(position + 0.5)) .. "%"
   end
+  local function command(name) return function() ctx.command(name) end end
+  local layers = {}
 
-  local layers = {
-    {
-      id = "window",
-      x = window.x,
-      y = window.y,
-      height = window.height,
-      build = stack,
-      props = { width = window.width, height = window.height, radius = 4, opacity = unavailable and 0.4 or 1 },
-      children = {
-        {
-          id = "view",
-          height = window.height,
-          build = ui.image,
-          props = { path = "assets/window-view.svg", width = window.width, height = window.height, fit = "cover" },
-        },
-        {
-          id = "slats",
-          y = -math.floor(window.height * position / 100 + 0.5),
-          height = window.height,
-          build = ui.image,
-          props = { path = "assets/window-slats.svg", width = window.width, height = window.height, fit = "stretch" },
-        },
-      },
-    },
-    text("value", 12, M.HEIGHT - 46, width - 46, 22, { text = label, fontSize = (unavailable or moving) and 13 or 17, fontWeight = "bold", color = "on_surface" }),
-    text("name", 12, M.HEIGHT - 24, width - 24, 16, { text = entity.name or entity.entity_id, fontSize = 11, color = "on_surface_variant" }),
-  }
-  if not unavailable then
-    if M.coverHasPosition(entity) then
-      layers[#layers + 1] = verticalSlider(window, ctx.slider)
+  if compact then
+    addView(layers, 6, 6, 40, 40, 9, 40 * (100 - position) / 100)
+    -- Two buttons on the right without position support, else one.
+    local textWidth = width - 54 - ((draggable or unavailable or moving) and 34 or 64)
+    layers[#layers + 1] = text("name", 54, 8, textWidth, 18, { text = entity.name or entity.entity_id, fontSize = 13, fontWeight = "semibold", color = "on_surface" })
+    layers[#layers + 1] = text("value", 54, 26, textWidth, 18, { text = value, fontSize = 12, fontWeight = "medium", color = SOFT_TEXT })
+    if draggable then
+      layers[#layers + 1] = dragArea({ x = 0, y = 0, width = width, height = COMPACT_HEIGHT }, ctx.slider, false)
+      layers[#layers + 1] = clickArea("flip", 6, 6, 40, 40, position > 0 and "Close" or "Open", command(position > 0 and "close" or "open"))
     else
-      -- No position support: the upper half opens, the lower half closes.
-      local half = math.floor(window.height / 2)
-      for index, command in ipairs({ "open", "close" }) do
-        layers[#layers + 1] = {
-          id = command,
-          x = window.x,
-          y = window.y + (index - 1) * half,
-          height = half,
-          build = ui.box,
-          props = {
-            width = window.width,
-            height = half,
-            fill = CLEAR,
-            tooltip = command == "open" and "Open" or "Close",
-            onClick = function() ctx.command(command) end,
-          },
-        }
-      end
+      layers[#layers + 1] = clickArea("details", 0, 0, width - 64, COMPACT_HEIGHT, "Details", ctx.openDetails)
+    end
+    local function action(x, glyph, tooltip, name)
+      layers[#layers + 1] = icon(name, x, 11, glyph, "on_surface")
+      layers[#layers + 1] = iconButton(name, x, 11, { tooltip = tooltip, onClick = command(name), onRightClick = ctx.openMenu })
     end
     if moving then
-      layers[#layers + 1] = {
-        id = "stop",
-        x = math.floor(width / 2) - 18,
-        y = window.y + math.floor(window.height / 2) - 18,
-        height = 36,
-        build = ui.button,
-        props = {
-          glyph = "player-stop",
-          variant = "primary",
-          width = 36,
-          height = 36,
-          tooltip = "Stop",
-          onClick = function() ctx.command("stop") end,
-        },
-      }
+      action(width - 34, "player-stop", "Stop", "stop")
+    elseif draggable or unavailable then
+      layers[#layers + 1] = icon("menu", width - 32, 11, "dots-vertical", "on_surface")
+      layers[#layers + 1] = menuButton(width - 32, 11, ctx)
+    else
+      action(width - 64, "chevron-up", "Open", "open")
+      action(width - 34, "chevron-down", "Close", "close")
+    end
+    return tile(width, ctx, layers)
+  end
+
+  local glass = HEIGHT - COVER_FOOTER
+  addView(layers, 0, 0, width, HEIGHT, TILE_RADIUS, glass * (100 - position) / 100)
+  layers[1].props.opacity = unavailable and 0.4 or 1
+  -- The hills reach down behind the text, so its colors do not follow the theme.
+  layers[#layers + 1] = valueText(12, HEIGHT - 50, width - 46, value, "#ffffff")
+  layers[#layers + 1] = nameText(12, HEIGHT - 26, width - 24, entity, "#d3d8e6")
+  if draggable then
+    layers[#layers + 1] = dragArea({ x = 0, y = 0, width = width, height = glass }, ctx.slider, true)
+  elseif not unavailable then
+    -- No position support: the upper half opens, the lower half closes.
+    local half = math.floor(glass / 2)
+    for index, name in ipairs({ "open", "close" }) do
+      local y = (index - 1) * half
+      if not moving then
+        layers[#layers + 1] = {
+          id = name .. "-hint",
+          x = math.floor((width - ICON_SIZE) / 2),
+          y = y + math.floor((half - ICON_SIZE) / 2),
+          height = ICON_SIZE,
+          build = ui.box,
+          props = { width = ICON_SIZE, height = ICON_SIZE, radius = ICON_SIZE / 2, fill = "#11131a99" },
+        }
+        layers[#layers + 1] = icon(name, math.floor((width - ICON_SIZE) / 2), y + math.floor((half - ICON_SIZE) / 2), index == 1 and "chevron-up" or "chevron-down", "#ffffff")
+      end
+      layers[#layers + 1] = clickArea(name, 0, y, width, half, index == 1 and "Open" or "Close", command(name))
     end
   end
-  addMenuButton(layers, width - 33, M.HEIGHT - 50, "on_surface_variant", ctx)
-  return stack(tileProps(entity, width, ctx), layers)
+  if moving then
+    layers[#layers + 1] = {
+      id = "stop",
+      x = math.floor(width / 2) - 18,
+      y = math.floor(glass / 2) - 18,
+      height = 36,
+      build = ui.button,
+      props = { glyph = "player-stop", variant = "primary", width = 36, height = 36, tooltip = "Stop", onClick = command("stop") },
+    }
+  end
+  layers[#layers + 1] = icon("menu", width - 33, HEIGHT - 41, "dots-vertical", "#ffffff")
+  layers[#layers + 1] = menuButton(width - 33, HEIGHT - 41, ctx)
+  return tile(width, ctx, layers)
 end
 
 -- Splits a group into widgets first and plain cards after them, both in their
--- configured order. A single widget would leave most of its row empty, so it
--- stays a card.
+-- configured order. A single large widget would leave most of its row empty,
+-- so it stays a card.
 function M.split(ids, rowFor)
   if noctalia.getConfig("panel_widgets") == false then return {}, ids end
   local tiles, cards = {}, {}
@@ -425,21 +531,22 @@ function M.split(ids, rowFor)
       cards[#cards + 1] = id
     end
   end
-  if #tiles < 2 then return {}, ids end
+  if #tiles < 2 and not M.isCompact() then return {}, ids end
   return tiles, cards
 end
 
 -- build(entity, width, selected) makes one widget. register(id) adds it to
 -- the keyboard order and returns whether it is selected.
 function M.rows(ids, rowFor, build, register)
+  compact = M.isCompact()
   local rows = {}
   local index = 1
   for _, size in ipairs(rowSizes(#ids)) do
     local tiles = {}
     local key = "ha-widgets-" .. ids[index]
-    for _ = 1, size do
+    for column = 1, size do
       local id = ids[index]
-      tiles[#tiles + 1] = build(rowFor(id), tileWidth(size), register(id))
+      tiles[#tiles + 1] = build(rowFor(id), tileWidth(size, column), register(id))
       index += 1
     end
     rows[#rows + 1] = ui.row({ key = key, gap = M.GAP }, tiles)

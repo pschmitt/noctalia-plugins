@@ -1,12 +1,31 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 112" preserveAspectRatio="none">
-  <rect width="160" height="112" fill="#c9cbd8"/>
-  <rect y="12" width="160" height="2" fill="#9a9daf"/>
-  <rect y="26" width="160" height="2" fill="#9a9daf"/>
-  <rect y="40" width="160" height="2" fill="#9a9daf"/>
-  <rect y="54" width="160" height="2" fill="#9a9daf"/>
-  <rect y="68" width="160" height="2" fill="#9a9daf"/>
-  <rect y="82" width="160" height="2" fill="#9a9daf"/>
-  <rect y="96" width="160" height="2" fill="#9a9daf"/>
-  <rect y="110" width="160" height="2" fill="#9a9daf"/>
-  <rect y="108" width="160" height="4" fill="#7d8093"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" preserveAspectRatio="none">
+  <rect width="160" height="160" fill="#cfd1dd"/>
+  <rect y="6" width="160" height="4" fill="#bfc1cf"/>
+  <rect y="10" width="160" height="2" fill="#8f92a6"/>
+  <rect y="18" width="160" height="4" fill="#bfc1cf"/>
+  <rect y="22" width="160" height="2" fill="#8f92a6"/>
+  <rect y="30" width="160" height="4" fill="#bfc1cf"/>
+  <rect y="34" width="160" height="2" fill="#8f92a6"/>
+  <rect y="42" width="160" height="4" fill="#bfc1cf"/>
+  <rect y="46" width="160" height="2" fill="#8f92a6"/>
+  <rect y="54" width="160" height="4" fill="#bfc1cf"/>
+  <rect y="58" width="160" height="2" fill="#8f92a6"/>
+  <rect y="66" width="160" height="4" fill="#bfc1cf"/>
+  <rect y="70" width="160" height="2" fill="#8f92a6"/>
+  <rect y="78" width="160" height="4" fill="#bfc1cf"/>
+  <rect y="82" width="160" height="2" fill="#8f92a6"/>
+  <rect y="90" width="160" height="4" fill="#bfc1cf"/>
+  <rect y="94" width="160" height="2" fill="#8f92a6"/>
+  <rect y="102" width="160" height="4" fill="#bfc1cf"/>
+  <rect y="106" width="160" height="2" fill="#8f92a6"/>
+  <rect y="114" width="160" height="4" fill="#bfc1cf"/>
+  <rect y="118" width="160" height="2" fill="#8f92a6"/>
+  <rect y="126" width="160" height="4" fill="#bfc1cf"/>
+  <rect y="130" width="160" height="2" fill="#8f92a6"/>
+  <rect y="138" width="160" height="4" fill="#bfc1cf"/>
+  <rect y="142" width="160" height="2" fill="#8f92a6"/>
+  <rect y="150" width="160" height="4" fill="#bfc1cf"/>
+  <rect y="154" width="160" height="2" fill="#8f92a6"/>
+  <rect y="162" width="160" height="4" fill="#bfc1cf"/>
+  <rect y="166" width="160" height="2" fill="#8f92a6"/>
 </svg>

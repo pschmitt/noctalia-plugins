@@ -1785,7 +1785,7 @@ local function entityRow(entity, isOther, isSelected)
     entityIcon(entity, 20),
     ui.column({ gap = 0, flexGrow = 1, tooltip = rowTooltip }, {
       ui.label({ text = entity.name or entity.entity_id, fontSize = 13, fontWeight = "semibold", maxLines = 1 }),
-      ui.label({ text = statusLine, fontSize = 11, color = "on_surface_variant", maxLines = 1 }),
+      ui.label({ text = statusLine, fontSize = 12, color = "on_surface/0.78", maxLines = 1 }),
     }),
   }
   if editMode and not isOther then
@@ -1915,6 +1915,7 @@ local function entityRow(entity, isOther, isSelected)
   local cardStyle = {}
   for key, value in pairs(CARD_STYLE) do cardStyle[key] = value end
   cardStyle.key = entityCardKey(entity.entity_id)
+  if widgets.isCompact() then cardStyle.padding = 6 end
   if isSelected then
     cardStyle.border = "primary"
     cardStyle.borderWidth = 1
@@ -2302,6 +2303,11 @@ local function listView()
     selectedItemIndex = #visibleItems > 0 and #visibleItems or nil
   end
   local selectedItem = (not editMode and selectedItemIndex ~= nil) and visibleItems[selectedItemIndex] or nil
+  if not editMode then
+    -- Widgets have a fixed width, so cards take the same one instead of growing
+    -- into the space of a hidden scrollbar.
+    content = { ui.column({ width = widgets.CONTENT_WIDTH, gap = 8 }, content) }
+  end
   local entityList = ui.scroll({
     flexGrow = 1,
     gap = 8,
