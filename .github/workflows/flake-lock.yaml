@@ -59,6 +59,16 @@ jobs:
           name: flake-lock-update
           path: ${{ runner.temp }}/update
 
+      # As the GitHub App, so that the checks of the pull request start without an approval.
+      - name: Get the app token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_APP_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Open the pull request
         uses: pschmitt/ci-workflows/.github/actions/publish-pr@main
         with:
@@ -68,4 +78,4 @@ jobs:
           branch: chore/update-flake-lock
           title: "Update flake.lock"
           commit-message: "flake.lock: Update"
-          token: ${{ github.token }}
+          token: ${{ steps.app-token.outputs.token }}
