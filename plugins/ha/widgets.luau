@@ -12,11 +12,12 @@ local HEIGHT = 160
 local COMPACT_HEIGHT = 52
 local COVER_FOOTER = 54
 local ICON_SIZE = 30
-M.GAP = 8
 
--- Panel content width: 420 minus the host's and the panel's own padding and
--- the scrollbar gutter.
-M.CONTENT_WIDTH = 348
+-- Panel content width: 420 minus the host's margin on both sides.
+M.CONTENT_WIDTH = 392
+-- The host's ui.scroll pads its content and reserves this for its scrollbar.
+M.SCROLL_PADDING = 4
+M.SCROLLBAR_LANE = 12
 local TILE_RADIUS = 14
 local TILE_FILL = "surface_container/0.58"
 local CLEAR = "#00000000"
@@ -32,6 +33,10 @@ local compact = false
 
 function M.isCompact()
   return noctalia.getConfig("panel_compact") == true
+end
+
+function M.gap()
+  return M.isCompact() and 6 or 8
 end
 
 -- Covers whose device class looks like a window covering. Garage doors, gates
@@ -59,7 +64,7 @@ end
 
 -- The first tiles take the pixels that do not divide evenly.
 local function tileWidth(perRow, index)
-  local total = M.CONTENT_WIDTH - M.GAP * (perRow - 1)
+  local total = M.CONTENT_WIDTH - M.gap() * (perRow - 1)
   return math.floor(total / perRow) + (index <= total % perRow and 1 or 0)
 end
 
@@ -291,11 +296,18 @@ function M.light(entity, width, ctx)
   end
   if not unavailable then
     if dimmable then
+      if compact then
+        -- The icon sits where a low level is grabbed, so it is no button.
+        ctx.slider.tapBelow = (toggleAt.x + ICON_SIZE) / width * 100
+        ctx.slider.onTap = function()
+          if ctx.busyGlyph == nil then ctx.toggle() end
+        end
+      end
       layers[#layers + 1] = dragArea({ x = 0, y = 0, width = width, height = height }, ctx.slider, not compact)
     else
       layers[#layers + 1] = clickArea("switch", 0, 0, width, height, ctx.on and "Turn off" or "Turn on", ctx.toggle)
     end
-    layers[#layers + 1] = powerButton("toggle", toggleAt.x, toggleAt.y, ctx)
+    if not (compact and dimmable) then layers[#layers + 1] = powerButton("toggle", toggleAt.x, toggleAt.y, ctx) end
   end
   layers[#layers + 1] = menuButton(menuAt.x, menuAt.y, ctx)
   return tile(width, ctx, layers)
@@ -455,8 +467,10 @@ function M.cover(entity, width, ctx)
     layers[#layers + 1] = text("name", 54, 8, textWidth, 18, { text = entity.name or entity.entity_id, fontSize = 13, fontWeight = "semibold", color = "on_surface" })
     layers[#layers + 1] = text("value", 54, 26, textWidth, 18, { text = value, fontSize = 12, fontWeight = "medium", color = SOFT_TEXT })
     if draggable then
+      -- A tap on the picture opens or closes, a drag may start there too.
+      ctx.slider.tapBelow = 46 / width * 100
+      ctx.slider.onTap = command(position > 0 and "close" or "open")
       layers[#layers + 1] = dragArea({ x = 0, y = 0, width = width, height = COMPACT_HEIGHT }, ctx.slider, false)
-      layers[#layers + 1] = clickArea("flip", 6, 6, 40, 40, position > 0 and "Close" or "Open", command(position > 0 and "close" or "open"))
     else
       layers[#layers + 1] = clickArea("details", 0, 0, width - 64, COMPACT_HEIGHT, "Details", ctx.openDetails)
     end
@@ -549,7 +563,7 @@ function M.rows(ids, rowFor, build, register)
       tiles[#tiles + 1] = build(rowFor(id), tileWidth(size, column), register(id))
       index += 1
     end
-    rows[#rows + 1] = ui.row({ key = key, gap = M.GAP }, tiles)
+    rows[#rows + 1] = ui.row({ key = key, gap = M.gap() }, tiles)
   end
   return rows
 end

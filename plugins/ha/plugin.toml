@@ -1,6 +1,6 @@
 id = "pschmitt/ha"
 name = "Home Assistant"
-version = "0.16.0"
+version = "0.17.0"
 plugin_api = 63
 author = "pschmitt"
 license = "GPL-3.0-only"
@@ -206,7 +206,7 @@ key = "panel_compact"
 type = "bool"
 label_key = "settings.panel_compact.label"
 description_key = "settings.panel_compact.description"
-default = false
+default = true
 
 [[setting]]
 key = "panel_show_search"

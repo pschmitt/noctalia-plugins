@@ -2303,16 +2303,22 @@ local function listView()
     selectedItemIndex = #visibleItems > 0 and #visibleItems or nil
   end
   local selectedItem = (not editMode and selectedItemIndex ~= nil) and visibleItems[selectedItemIndex] or nil
-  if not editMode then
-    -- Widgets have a fixed width, so cards take the same one instead of growing
-    -- into the space of a hidden scrollbar.
-    content = { ui.column({ width = widgets.CONTENT_WIDTH, gap = 8 }, content) }
-  end
+  -- The list is as wide as the header and the search field. Its scroll view is
+  -- wider, so that its own padding and the scrollbar lie in the panel's margin.
+  content = { ui.column({ width = widgets.CONTENT_WIDTH, gap = widgets.gap() }, content) }
   local entityList = ui.scroll({
     flexGrow = 1,
-    gap = 8,
     revealKey = selectedItem and selectedItem.scrollKey or nil,
   }, content)
+  -- Only a row in a column that does not stretch may be wider than the panel.
+  entityList = ui.column({ flexGrow = 1, align = "start" }, {
+    ui.row({
+      flexGrow = 1,
+      align = "stretch",
+      width = widgets.CONTENT_WIDTH + widgets.SCROLL_PADDING * 2 + widgets.SCROLLBAR_LANE,
+      translateX = -widgets.SCROLL_PADDING,
+    }, { entityList }),
+  })
   if showSearch and searchAtBottom then
     return ui.column({ flexGrow = 1, gap = 8 }, { entityList, entitySearch() })
   end
@@ -2567,7 +2573,8 @@ render = function()
   children[#children + 1] = view == "list" and listView() or (view == "browse" and browseView() or detailsView())
   if view == "list" and editMode then children[#children + 1] = footer() end
   syncPanelTicks()
-  panel.render(ui.column({ flexGrow = 1, padding = 12, gap = 8 }, children))
+  -- The host already keeps a margin around the panel.
+  panel.render(ui.column({ flexGrow = 1, gap = 8 }, children))
 end
 
 -- ── State watches ────────────────────────────────────────────────────────────

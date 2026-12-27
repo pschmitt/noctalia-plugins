@@ -14,6 +14,7 @@ local STEP_DELAY_MS = 500
 -- The slider reports a wheel step or arrow key as a change that ends at once,
 -- while a press on the same spot takes longer to be released.
 local INSTANT_CHANGE_MS = 15
+local TAP_MS = 500
 local INSTANT_CHANGE_MAX = widgets.LEVEL_STEP * 2
 
 local levels = {}
@@ -83,7 +84,7 @@ end
 function M.value(key, actual)
   local level = levels[key]
   if level == nil then return actual end
-  if level.drag ~= nil then return level.drag end
+  if level.drag ~= nil and not level.maybeTap then return level.drag end
   if level.value ~= nil then return level.value end
   return actual
 end
@@ -135,10 +136,20 @@ end
 -- read(row) and `instant`, which says whether wheel steps and arrow keys
 -- count: they dim a lamp, but must not move a blind when someone only wanted
 -- to scroll.
+-- A widget can set `tapBelow` and `onTap` on the result: a short press that
+-- starts below that value and does not move is then a tap (on the icon drawn
+-- there), while a drag may still start at the same place.
 function M.slider(entityId, shown, opts)
   local rounded = widgets.roundLevel(shown)
   local slider = sliderValue(entityId, rounded)
-  return {
+  local handle
+  local function release(level)
+    level.drag = nil
+    level.maybeTap = nil
+    if level.value == nil then levels[entityId] = nil end
+    changed()
+  end
+  handle = {
     value = slider.value + slider.nudge,
     onChange = function(nextValue)
       local value = widgets.roundLevel(nextValue)
@@ -153,6 +164,10 @@ function M.slider(entityId, shown, opts)
       if level.drag == nil then
         level.dragSince = noctalia.nowMs()
         level.dragFrom = slider.at
+        level.pressedAt = value
+        level.maybeTap = handle.tapBelow ~= nil and value <= handle.tapBelow
+      elseif math.abs(value - level.pressedAt) > widgets.LEVEL_STEP then
+        level.maybeTap = false
       end
       slider.at = value
       level.drag = value
@@ -160,14 +175,21 @@ function M.slider(entityId, shown, opts)
     end,
     onDragEnd = function()
       local level = levels[entityId]
-      if level == nil or level.drag == nil then return end
+      if level == nil or level.drag == nil then
+        -- Pressed exactly where the slider already stood.
+        if handle.tapBelow ~= nil and slider.at > 0 and slider.at <= handle.tapBelow then handle.onTap() end
+        return
+      end
       local value = level.drag
       local instant = noctalia.nowMs() - level.dragSince < INSTANT_CHANGE_MS
         and math.abs(value - level.dragFrom) <= INSTANT_CHANGE_MAX
       if instant and not opts.instant then
-        level.drag = nil
-        if level.value == nil then levels[entityId] = nil end
-        changed()
+        release(level)
+        return
+      end
+      if level.maybeTap and not instant and noctalia.nowMs() - level.dragSince < TAP_MS then
+        release(level)
+        handle.onTap()
         return
       end
       hold(entityId, {
@@ -179,6 +201,7 @@ function M.slider(entityId, shown, opts)
       }, instant and STEP_DELAY_MS or 0)
     end,
   }
+  return handle
 end
 
 function M.climateTarget(entity)
