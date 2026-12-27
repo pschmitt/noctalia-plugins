@@ -114,6 +114,12 @@ Static checks are the floor, not the finish:
   and panel headlessly with mocked data and reports what Noctalia logged. Look
   at the images. Run it after visual changes and commit the new screenshots;
   never commit screenshots of a real desktop.
+- `nix run .#live-test` on the test workstation (`--only <plugin>` for one)
+  runs a second, headless Noctalia with that machine's real config, hardware
+  and services, opens every panel and fails on plugin errors. It finds what
+  mocked data cannot, such as slow services or other battery names, and works
+  while the screen is locked or in use. Its screenshots show real data: never
+  commit them.
 - Deploy and look at it. Static checks cannot tell you whether a popup renders,
   animates or stalls.
 

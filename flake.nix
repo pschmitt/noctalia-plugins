@@ -142,11 +142,33 @@
               exec bash ./scripts/take-screenshots.sh "$@"
             '';
           };
+          liveTest = pkgs.writeShellApplication {
+            name = "noctalia-plugins-live-test";
+            runtimeInputs = [
+              pkgs.coreutils
+              pkgs.findutils
+              pkgs.gawk
+              pkgs.getconf
+              pkgs.gnugrep
+              pkgs.gnused
+              pkgs.grim
+              pkgs.python3
+              pkgs.sway
+            ];
+            text = ''
+              export NOCTALIA_PLUGINS_DIR="${self.packages.${system}.default}/share/noctalia-plugins"
+              exec bash ${./scripts/live-test.sh} "$@"
+            '';
+          };
         in
         {
           screenshots = {
             type = "app";
             program = "${screenshots}/bin/noctalia-plugins-screenshots";
+          };
+          live-test = {
+            type = "app";
+            program = "${liveTest}/bin/noctalia-plugins-live-test";
           };
         }
       );
