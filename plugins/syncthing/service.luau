@@ -8,6 +8,49 @@
 -- "st.device-qr", and "st.action", and executes commands sent by the UI entries
 -- through "st.cmd".
 
+-- Noctalia caps async work per plugin entry (4 file reads, 8 commands, 8 HTTP requests) and
+-- across all plugins (32 commands). Beyond a cap the call returns false and
+-- never runs its callback, which would leave a poll in flight forever. Queue
+-- up to the per-entry cap and report a refused call as a failed one.
+local function limitAsync(start, limit, refused)
+  local active, head, tail = 0, 1, 0
+  local waiting = {}
+  local launch
+
+  local function pump()
+    while active < limit and head <= tail do
+      local job = waiting[head]
+      waiting[head] = nil
+      head += 1
+      launch(job[1], job[2], job[3])
+    end
+  end
+
+  launch = function(target, callback, timeoutMs)
+    active += 1
+    local function done(...)
+      active -= 1
+      pump()
+      callback(...)
+    end
+    if not start(target, done, timeoutMs) then
+      done(refused())
+    end
+  end
+
+  return function(target, callback, timeoutMs)
+    tail += 1
+    waiting[tail] = { target, callback, timeoutMs }
+    pump()
+  end
+end
+
+local httpRequest = limitAsync(function(request, callback)
+  return noctalia.http(request, callback)
+end, 8, function()
+  return { ok = false, status = 0, body = "" }
+end)
+
 local DEFAULT_CONFIG_PATHS = {
   "~/.local/state/syncthing/config.xml",
   "~/.config/syncthing/config.xml",
@@ -79,6 +122,17 @@ local actionNonce = 0
 -- (see completionIsStale). Dropped whenever the device disconnects.
 local completionCache = {}
 local COMPLETION_MAX_AGE_MS = 300000
+-- The device whose completion is being asked (one at a time, it is expensive),
+-- and the earliest time to ask again after a request failed. On a busy or large database that endpoint can hang
+-- past Noctalia's 30 s HTTP timeout, so nothing may wait for it.
+local completionPending = nil
+local completionRetryAt = {}
+-- The same for /rest/db/status: the last answer per folder id, folders still
+-- being asked, and a function that publishes the current poll without them.
+local folderStatusCache = {}
+local folderStatusPending = {}
+local publishPartial = nil
+local PARTIAL_AFTER_MS = 3000
 -- BEP keepalive pings move a handful of bytes per connection every minute or
 -- so; only traffic beyond this (accumulated since the cached answer) counts
 -- as a sign the device's completion may have changed.
@@ -243,7 +297,7 @@ local function fetch(path, opts, cb)
     headers = headers or {}
     table.insert(headers, "Content-Type: application/json")
   end
-  local started = noctalia.http({
+  httpRequest({
     url = cfg.baseUrl .. path,
     method = opts.method,
     headers = headers,
@@ -252,9 +306,6 @@ local function fetch(path, opts, cb)
   }, function(res)
     cb(res.ok, res.status, res.body)
   end)
-  if not started then
-    cb(false, 0, "")
-  end
 end
 
 -- ── Snapshot & action publishing ─────────────────────────────────────────────
@@ -385,6 +436,7 @@ local function publish(snapshot, generation)
     cachedVersion = nil
     lastTotals = nil
     completionCache = {}
+    folderStatusCache = {}
   elseif snapshot.state == "disconnected" then
     lastTotals = nil
   end
@@ -505,12 +557,18 @@ end
 local function fetchFolderStatuses(snapshot, monitoredFolders, generation)
   local remaining = 0
   local summaries = {}
+  local finalized = false
 
   local function finalize()
-    if generation ~= pollGeneration then
+    if finalized or generation ~= pollGeneration then
       return
     end
-    for _, s in summaries do
+    finalized = true
+    publishPartial = nil
+    for index, folder in monitoredFolders do
+      -- No answer yet: show the previous one, or that Syncthing is busy with it.
+      local s = summaries[index]
+        or summarizeFolder(folder, folderStatusCache[folder.id] or { state = "scanning" })
       table.insert(snapshot.folders, s)
       local t = snapshot.totals
       t.monitoredFolders += 1
@@ -540,7 +598,7 @@ local function fetchFolderStatuses(snapshot, monitoredFolders, generation)
   for index, folder in monitoredFolders do
     if folder.paused then
       summaries[index] = summarizeFolder(folder, { state = "paused" })
-    else
+    elseif not folderStatusPending[folder.id] then
       remaining += 1
     end
   end
@@ -548,17 +606,25 @@ local function fetchFolderStatuses(snapshot, monitoredFolders, generation)
     finalize()
     return
   end
+  publishPartial = finalize
 
   for index, folder in monitoredFolders do
-    if folder.paused then
+    if folder.paused or folderStatusPending[folder.id] then
       continue
     end
+    folderStatusPending[folder.id] = true
     fetch(`/rest/db/status?folder={noctalia.string.urlEncode(folder.id)}`, {}, function(ok, status, body)
-      if generation ~= pollGeneration then
+      folderStatusPending[folder.id] = nil
+      local parsed = ok and status < 400 and noctalia.json.decode(body) or nil
+      if parsed then
+        folderStatusCache[folder.id] = parsed
+      end
+      if finalized or generation ~= pollGeneration then
         return
       end
-      local parsed = ok and status < 400 and noctalia.json.decode(body) or nil
-      summaries[index] = summarizeFolder(folder, parsed or { state = "error", error = `folder status HTTP {status}` })
+      if parsed or status > 0 then
+        summaries[index] = summarizeFolder(folder, parsed or { state = "error", error = `folder status HTTP {status}` })
+      end
       remaining -= 1
       if remaining == 0 then
         finalize()
@@ -585,24 +651,45 @@ local function completionIsStale(cached, traffic)
   return noctalia.nowMs() - cached.at >= COMPLETION_MAX_AGE_MS
 end
 
--- Third-and-a-half stage: per-device completion, joined, then on to folder
--- statuses. Only connected, unpaused devices whose cached answer is stale are
--- queried; the rest reuse the cache or keep the completion=100 default.
+-- Third-and-a-half stage: per-device completion, then on to folder statuses.
+-- The snapshot uses the cached answers (or keeps the completion=100 default);
+-- stale ones are refreshed in the background for the next poll.
 local function fetchDeviceCompletions(snapshot, monitoredFolders, generation, deviceTraffic)
-  local candidates = {}
   local seen = {}
   for _, device in snapshot.devicesList do
     if device.isSelf or not device.connected or device.paused then
       continue
     end
-    seen[device.id] = true
-    local traffic = deviceTraffic[device.id] or { inB = 0, outB = 0 }
-    local cached = completionCache[device.id]
-    if completionIsStale(cached, traffic) then
-      table.insert(candidates, { device = device, traffic = traffic })
-    else
+    local id = device.id
+    seen[id] = true
+    local traffic = deviceTraffic[id] or { inB = 0, outB = 0 }
+    local cached = completionCache[id]
+    if cached then
       device.completion = cached.completion
       device.needItems = cached.needItems
+    end
+    if
+      completionIsStale(cached, traffic)
+      and completionPending == nil
+      and noctalia.nowMs() >= (completionRetryAt[id] or 0)
+    then
+      completionPending = id
+      fetch(`/rest/db/completion?device={noctalia.string.urlEncode(id)}`, {}, function(ok, status, body)
+        completionPending = nil
+        local parsed = ok and status < 400 and noctalia.json.decode(body) or nil
+        if not parsed then
+          completionRetryAt[id] = noctalia.nowMs() + COMPLETION_MAX_AGE_MS
+          return
+        end
+        completionRetryAt[id] = nil
+        completionCache[id] = {
+          completion = tonumber(parsed.completion) or 100,
+          needItems = tonumber(parsed.needItems) or 0,
+          inB = traffic.inB,
+          outB = traffic.outB,
+          at = noctalia.nowMs(),
+        }
+      end)
     end
   end
   for id in completionCache do
@@ -610,35 +697,7 @@ local function fetchDeviceCompletions(snapshot, monitoredFolders, generation, de
       completionCache[id] = nil
     end
   end
-  if #candidates == 0 then
-    fetchFolderStatuses(snapshot, monitoredFolders, generation)
-    return
-  end
-  local remaining = #candidates
-  for _, candidate in candidates do
-    local device = candidate.device
-    fetch(`/rest/db/completion?device={noctalia.string.urlEncode(device.id)}`, {}, function(ok, status, body)
-      if generation ~= pollGeneration then
-        return
-      end
-      local parsed = ok and status < 400 and noctalia.json.decode(body) or nil
-      if parsed then
-        device.completion = tonumber(parsed.completion) or 100
-        device.needItems = tonumber(parsed.needItems) or 0
-        completionCache[device.id] = {
-          completion = device.completion,
-          needItems = device.needItems,
-          inB = candidate.traffic.inB,
-          outB = candidate.traffic.outB,
-          at = noctalia.nowMs(),
-        }
-      end
-      remaining -= 1
-      if remaining == 0 then
-        fetchFolderStatuses(snapshot, monitoredFolders, generation)
-      end
-    end)
-  end
+  fetchFolderStatuses(snapshot, monitoredFolders, generation)
 end
 
 -- Second stage: the core endpoints in parallel, joined.
@@ -836,6 +895,10 @@ end
 
 poll = function(_force)
   if pollPending then
+    if publishPartial and noctalia.nowMs() - pollStartedAt >= PARTIAL_AFTER_MS then
+      publishPartial()
+      return
+    end
     -- Still waiting on a poll that has not timed out: coalesce into it.
     if noctalia.nowMs() - pollStartedAt < STUCK_MS then
       pollAgain = true
@@ -847,6 +910,7 @@ poll = function(_force)
   pollPending = true
   pollStartedAt = noctalia.nowMs()
   pollGeneration += 1
+  publishPartial = nil
   local generation = pollGeneration
   -- While nothing is answering, re-read config.xml every poll: this is exactly
   -- the case where the user is installing or fixing Syncthing and the file is

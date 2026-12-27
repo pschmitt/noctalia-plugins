@@ -46,7 +46,7 @@ line is the canary: check for it after every change (see Verification).
   synchronously inside the callback that made it, and that time is charged to
   that callback. Collect partial results and publish a single time per refresh.
 - **Mind the per-entry limits.** Noctalia allows 4 `readFileAsync`, 8
-  `runAsync` with a callback and 4 `runStream` per plugin entry. Beyond that
+  `runAsync` with a callback, 8 `http` and 4 `runStream` per plugin entry. Beyond that
   the call returns false and the callback never runs, which leaves an in-flight
   flag set forever. Go through the `limitAsync` queue at the top of the
   services instead of calling them directly.

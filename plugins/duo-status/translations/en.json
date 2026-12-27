@@ -50,7 +50,7 @@
     },
     "battery_device": {
       "label": "Battery Device",
-      "description": "The power supply device name in sysfs (e.g., BAT0 or BAT1)."
+      "description": "The power supply device name in sysfs (e.g., BAT0 or BAT1). When it does not exist, the first system battery is used."
     },
     "poll_interval": {
       "label": "Poll Interval",

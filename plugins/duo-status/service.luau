@@ -260,6 +260,44 @@ local function batteryDevice()
   return d:gsub("/+$", ""):match("[^/]+$") or "BAT0"
 end
 
+-- Battery names vary (BAT0, BAT1, BATT, ...). When the configured one does not
+-- exist, use the first system battery instead of showing made-up values.
+local detectedBattery = nil
+local detectedFor = nil
+
+local function resolveBattery(cb)
+  local configured = batteryDevice()
+  if detectedFor == configured then
+    cb(detectedBattery)
+    return
+  end
+  local psRoot = SYSFS_ROOT .. "/sys/class/power_supply"
+  local names = noctalia.listDir(psRoot) or {}
+  table.sort(names)
+  local paths = {}
+  for _, name in ipairs(names) do
+    if name == configured then
+      detectedFor, detectedBattery = configured, configured
+      cb(configured)
+      return
+    end
+    table.insert(paths, psRoot .. "/" .. name .. "/type")
+    table.insert(paths, psRoot .. "/" .. name .. "/scope")
+  end
+  readFilesAsync(paths, function(files)
+    local found = configured
+    for i, name in ipairs(names) do
+      -- Peripherals such as mice report the scope "Device"
+      if trim(files[2 * i - 1]) == "Battery" and trim(files[2 * i]) ~= "Device" then
+        found = name
+        break
+      end
+    end
+    detectedFor, detectedBattery = configured, found
+    cb(found)
+  end)
+end
+
 local function readPowerProfileAsync(cb)
   runAsync({
     BUSCTL_BIN, "--system", "get-property",
@@ -309,68 +347,69 @@ local function pollBattery(onDone)
     return
   end
   batteryInFlight = true
-  local device = batteryDevice()
-  local root = SYSFS_ROOT .. "/sys/class/power_supply/" .. device
+  resolveBattery(function(device)
+    local root = SYSFS_ROOT .. "/sys/class/power_supply/" .. device
 
-  readFilesAsync({
-    root .. "/capacity",
-    root .. "/status",
-    root .. "/power_now",
-    root .. "/current_now",
-    root .. "/voltage_now",
-  }, function(files)
-    local cap = tonumber(trim(files[1]))
-    if cap then
-      state.battery.percent = math.clamp(math.floor(cap + 0.5), 0, 100)
-    end
+    readFilesAsync({
+      root .. "/capacity",
+      root .. "/status",
+      root .. "/power_now",
+      root .. "/current_now",
+      root .. "/voltage_now",
+    }, function(files)
+      local cap = tonumber(trim(files[1]))
+      if cap then
+        state.battery.percent = math.clamp(math.floor(cap + 0.5), 0, 100)
+      end
 
-    local status = trim(files[2])
-    if status ~= "" then
-      state.battery.status = status
-      state.battery.charging = (status == "Charging")
-    end
+      local status = trim(files[2])
+      if status ~= "" then
+        state.battery.status = status
+        state.battery.charging = (status == "Charging")
+      end
 
-    local powerNow = tonumber(trim(files[3]))
-    if powerNow then
-      state.battery.watts = math.floor((math.abs(powerNow) / 1e6) * 10 + 0.5) / 10.0
-    else
-      local curr = tonumber(trim(files[4])) or 0
-      local volt = tonumber(trim(files[5])) or 0
-      if curr ~= 0 and volt > 0 then
-        -- current_now is µA, voltage_now is µV -> µA * µV / 1e12 = Watts.
-        state.battery.watts = math.floor((math.abs(curr) * volt / 1e12) * 10 + 0.5) / 10.0
+      local powerNow = tonumber(trim(files[3]))
+      if powerNow then
+        state.battery.watts = math.floor((math.abs(powerNow) / 1e6) * 10 + 0.5) / 10.0
       else
-        state.battery.watts = 0
+        local curr = tonumber(trim(files[4])) or 0
+        local volt = tonumber(trim(files[5])) or 0
+        if curr ~= 0 and volt > 0 then
+          -- current_now is µA, voltage_now is µV -> µA * µV / 1e12 = Watts.
+          state.battery.watts = math.floor((math.abs(curr) * volt / 1e12) * 10 + 0.5) / 10.0
+        else
+          state.battery.watts = 0
+        end
       end
-    end
 
-    local pending = 2
-    local function doneSub()
-      pending -= 1
-      if pending > 0 then
-        return
+      local pending = 2
+      local function doneSub()
+        pending -= 1
+        if pending > 0 then
+          return
+        end
+        batteryInFlight = false
+        if onDone then
+          onDone()
+        else
+          publish()
+        end
       end
-      batteryInFlight = false
-      if onDone then
-        onDone()
-      else
-        publish()
-      end
-    end
 
-    readPowerProfileAsync(function(prof)
-      if prof and POWER_PROFILES[prof] then
-        state.battery.profile = prof
-        state.battery.powerSaver = (prof == "power-saver")
-      end
-      doneSub()
-    end)
+      readPowerProfileAsync(function(prof)
+        if prof and POWER_PROFILES[prof] then
+          state.battery.profile = prof
+          state.battery.powerSaver = (prof == "power-saver")
+        end
+        doneSub()
+      end)
 
-    readTimeRemainingAsync(device, state.battery.charging, function(eta)
-      if eta ~= nil then
-        state.battery.timeRemaining = eta
-      end
-      doneSub()
+      readTimeRemainingAsync(device, state.battery.charging, function(eta)
+        if eta ~= nil then
+          state.battery.timeRemaining = eta
+        end
+        doneSub()
+      end)
     end)
   end)
 end
