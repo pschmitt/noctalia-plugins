@@ -10,6 +10,7 @@ local DEFAULTS = {
   unauthorized = "error",
   error = "error",
   unconfigured = "outline_variant",
+  connecting = "secondary",
   disabled = "outline_variant",
 }
 

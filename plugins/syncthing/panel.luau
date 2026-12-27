@@ -135,7 +135,7 @@ local UNCONFIGURED_DETAILS = {
 
 local function statusSummary()
   if not snapshot then
-    return tr("state.unconfigured")
+    return tr("state.connecting")
   end
   local state = snapshot.state
   if state == "unconfigured" and UNCONFIGURED_DETAILS[snapshot.detail] then
@@ -402,7 +402,7 @@ local function header()
   local folder = selectedFolder()
   local device = selectedDevice()
   local selected = folder or device
-  local state = snapshot and snapshot.state or "unconfigured"
+  local state = snapshot and snapshot.state or "connecting"
 
   local pauseTarget = folder and `folder:{folder.id}`
     or device and `device:{device.id}`
@@ -1152,6 +1152,9 @@ render = function()
   local offline = snapshot and snapshot.state == "offline"
   if offline then
     table.insert(children, offlinePrompt())
+  elseif not snapshot then
+    -- Nothing has answered yet; the header says so. A busy Syncthing can take
+    -- a while, and empty lists would look like a missing setup.
   elseif view == "folder" then
     table.insert(children, folderDetailsView())
   elseif view == "device" then
@@ -1161,12 +1164,12 @@ render = function()
       text = statusSummary(),
       fontSize = 12,
       color = "on_surface/0.8",
-      visible = not snapshot or (snapshot.state ~= "idle" and snapshot.state ~= "syncing"),
+      visible = snapshot.state ~= "idle" and snapshot.state ~= "syncing",
     }))
     table.insert(children, tabs())
     table.insert(children, folderList())
   end
-  if not offline then
+  if snapshot and not offline then
     table.insert(children, ratesLabel())
   end
   panel.setNeedsFrameTick(needsFrameTick())

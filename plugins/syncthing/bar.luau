@@ -34,7 +34,7 @@ local function sendCmd(action)
 end
 
 local function stateOf()
-  return snapshot and snapshot.state or "unconfigured"
+  return snapshot and snapshot.state or "connecting"
 end
 
 local function pendingText()

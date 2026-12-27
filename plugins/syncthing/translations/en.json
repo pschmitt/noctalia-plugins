@@ -130,6 +130,7 @@
   "settings.url.label": "GUI URL",
   "shortcut.label": "Syncthing",
   "state.cleaning": "Cleaning versions",
+  "state.connecting": "Waiting for Syncthing…",
   "state.disconnected": "No devices connected",
   "state.error": "Error",
   "state.idle": "Up to date",

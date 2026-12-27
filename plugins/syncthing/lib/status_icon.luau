@@ -14,6 +14,7 @@ local ICONS = {
   disconnected = "issue",
   syncing = "syncing",
   unconfigured = "syncing",
+  connecting = "syncing",
   paused = "paused",
   idle = "synced",
 }

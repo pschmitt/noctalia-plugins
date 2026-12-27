@@ -30,7 +30,7 @@ local function stat(value, label)
 end
 
 local function render()
-  local state = snapshot and snapshot.state or "unconfigured"
+  local state = snapshot and snapshot.state or "connecting"
   local color = stateColors.get(state)
   local devices = snapshot and `{snapshot.devices.connected}/{snapshot.devices.configured}` or "-"
   local folders = snapshot and tostring(snapshot.totals.monitoredFolders) or "-"
