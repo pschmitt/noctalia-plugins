@@ -426,6 +426,30 @@ EOF
     sleep 0.25
   done
 
+  # The small popups that the Home Assistant bar icons open; they start right at the bar
+  if plugin_selected ha
+  then
+    local popup entity
+    for popup in lamp:light.office_desk blinds:cover.office_blinds washer:sensor.washer_status
+    do
+      entity="${popup#*:}"
+      popup="${popup%%:*}"
+      info "Capturing popup: ha ${popup}"
+      noctalia msg panel-open pschmitt/ha:flyout "$entity" >/dev/null 2>&1 || true
+      sleep 1
+      raw="${WORK_DIR}/frames/ha-popup-${popup}-raw.png"
+      capture_frame "${raw}"
+      if ! python3 "${script_dir}/screenshots/compose.py" crop \
+        "${raw}" "${repo_root}/plugins/ha/screenshots/popup-${popup}.png" \
+        --top-skip "$(( 52 * OUT_SCALE ))" --pad 0
+      then
+        err "Failed to crop popup ${popup}"
+      fi
+      noctalia msg panel-close pschmitt/ha:flyout >/dev/null 2>&1 || true
+      sleep 0.25
+    done
+  fi
+
   # Pass 2: Individual bar widgets (centered alone on the bar for exact zero-clip crops)
   for plugin in "${all_plugins[@]}"
   do

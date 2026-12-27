@@ -158,7 +158,7 @@ def format_ha_status_tsv(tmpl: str) -> str:
         attrs = ent["attributes"]
         state = ent["state"]
         unit = attrs.get("unit_of_measurement", "")
-        display = f"{state} {unit}".strip() if unit else state
+        display = attrs.get("remaining") or (f"{state} {unit}".strip() if unit else state)
         rgb = attrs.get("rgb_color") or ["", "", ""]
         modes = ",".join(attrs.get("supported_color_modes") or [])
         osc = ""
@@ -288,6 +288,26 @@ HA_ENTITIES: dict[str, dict] = {
             "icon": "mdi:thermometer",
         },
     },
+    "sensor.washer_status": {
+        "entity_id": "sensor.washer_status",
+        "state": "rinsing",
+        "attributes": {"friendly_name": "Washer", "icon": "mdi:washing-machine", "remaining": "0:38:00"},
+    },
+    "sensor.washer_total": {
+        "entity_id": "sensor.washer_total",
+        "state": "95",
+        "attributes": {"friendly_name": "Washer total time", "unit_of_measurement": "min"},
+    },
+    "sensor.washer_temperature": {
+        "entity_id": "sensor.washer_temperature",
+        "state": "40",
+        "attributes": {"friendly_name": "Water", "unit_of_measurement": "°C", "device_class": "temperature"},
+    },
+    "sensor.washer_energy": {
+        "entity_id": "sensor.washer_energy",
+        "state": "0.6",
+        "attributes": {"friendly_name": "Energy", "unit_of_measurement": "kWh", "device_class": "energy"},
+    },
     "sensor.home_power": {
         "entity_id": "sensor.home_power",
         "state": "342",
@@ -341,6 +361,13 @@ def apply_ha_service(service: str, data: dict) -> None:
     elif service == "light/turn_on" and "brightness" in data:
         ent["state"] = "on" if data["brightness"] > 0 else "off"
         attrs["brightness"] = data["brightness"]
+    elif service == "light/turn_on" and "rgb_color" in data:
+        ent["state"] = "on"
+        attrs["rgb_color"] = data["rgb_color"]
+        attrs.pop("color_temp_kelvin", None)
+    elif service == "light/turn_on" and "color_temp_kelvin" in data:
+        ent["state"] = "on"
+        attrs["color_temp_kelvin"] = data["color_temp_kelvin"]
     elif service == "climate/set_temperature":
         attrs["temperature"] = data["temperature"]
     elif service == "cover/set_cover_position":

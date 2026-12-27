@@ -5,6 +5,7 @@
 -- for and stays on screen until Home Assistant reports it or the timeout
 -- fires. `sendAt` delays the command so quick repeated steps become one call.
 
+local shared = require("./shared.luau")
 local widgets = require("./widgets.luau")
 
 local M = {}
@@ -265,6 +266,63 @@ end
 
 function M.rememberedBrightness(entityId)
   return lastBrightness[entityId] or 100
+end
+
+local function brightnessPercent(row)
+  return shared.isOn(row.state) and row.brightness and math.floor(row.brightness / 255 * 100 + 0.5) or 0
+end
+
+-- The visual widget of a light, thermostat or window covering, with everything
+-- it needs to act. env: key, selected, pending (the running action, or nil),
+-- busyGlyph, beginPending(opts), send(command), openDetails, openMenu
+function M.widget(entity, width, env)
+  local entityId = entity.entity_id
+  local domain = shared.domainOf(entityId)
+  local pending = env.pending
+  local on = shared.isOn(entity.state)
+  if pending and pending.checked ~= nil then on = pending.checked end
+  local ctx = {
+    key = env.key,
+    selected = env.selected,
+    on = on,
+    busyGlyph = env.busyGlyph,
+    openDetails = env.openDetails,
+    openMenu = env.openMenu,
+    toggle = function()
+      env.beginPending({ checked = not on, action = "toggle" })
+      env.send({ action = "toggle", entity_id = entityId })
+    end,
+  }
+  if domain == "light" then
+    local actual = brightnessPercent(entity)
+    M.rememberBrightness(entityId, actual)
+    -- Turning on restores the previous brightness; show that until HA answers.
+    if pending and pending.checked == true and actual == 0 then actual = M.rememberedBrightness(entityId) end
+    ctx.level = M.value(entityId, actual)
+    if M.has(entityId) then ctx.on = ctx.level > 0 end
+    ctx.slider = M.slider(entityId, ctx.level, {
+      instant = true,
+      command = function(value) return { action = "set_brightness", entity_id = entityId, value = (value / 100) * 255 } end,
+      read = brightnessPercent,
+    })
+    return widgets.light(entity, width, ctx)
+  elseif domain == "climate" then
+    ctx.target = M.climateTarget(entity)
+    ctx.step = function(direction) M.stepClimate(entity, direction) end
+    return widgets.climate(entity, width, ctx)
+  end
+  ctx.position = M.value(entityId, tonumber(entity.position))
+  ctx.slider = M.slider(entityId, ctx.position, {
+    instant = false,
+    command = function(value) return { action = "set_cover_position", entity_id = entityId, value = value } end,
+    read = function(row) return row.position end,
+  })
+  ctx.command = function(command)
+    M.clear(entityId)
+    env.beginPending({ action = "cover:" .. command })
+    env.send({ action = "cover", entity_id = entityId, command = command })
+  end
+  return widgets.cover(entity, width, ctx)
 end
 
 return M

@@ -774,10 +774,16 @@ def write_demo_configs(
 
     (cfg_dir / "ha.yaml").write_text(
         """bar:
+  - entity_id: light.office_desk
+    widget: icon
   - entity_id: sensor.office_temperature
     label: Office
-  - entity_id: fan.office_fan
-    label: Fan
+  - entity_id: sensor.washer_status
+    widget: progress
+    state_template: "{{ state_attr('sensor.washer_status', 'remaining') }}"
+    total_entity_id: sensor.washer_total
+    state_format: short_duration
+    details: [sensor.washer_temperature, sensor.washer_energy]
 
 sections:
   - id: office
@@ -1010,6 +1016,7 @@ poll_interval = 1
 [plugin_settings."pschmitt/ha"]
 server_file = "{ha_server_file}"
 token_file = "{ha_token_file}"
+bar_display_mode = "single"
 animations_enabled = false
 panel_placement = "floating"
 panel_position = "center"

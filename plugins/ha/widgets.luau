@@ -51,10 +51,14 @@ end
 -- and doors keep the plain card.
 local WINDOW_COVERS = { [""] = true, awning = true, blind = true, curtain = true, shade = true, shutter = true, window = true }
 
+function M.isWindowCover(entity)
+  return WINDOW_COVERS[tostring(entity.device_class or "")] == true
+end
+
 function M.supports(entity)
   if type(entity) ~= "table" or entity.panel_controls ~= nil then return false end
   local domain = shared.domainOf(entity.entity_id)
-  if domain == "cover" then return WINDOW_COVERS[tostring(entity.device_class or "")] == true end
+  if domain == "cover" then return M.isWindowCover(entity) end
   return domain == "light" or domain == "climate"
 end
 
@@ -553,6 +557,23 @@ function M.cover(entity, width, ctx)
   layers[#layers + 1] = icon("menu", width - 33, HEIGHT - 41, "dots-vertical", "#ffffff")
   layers[#layers + 1] = menuButton(width - 33, HEIGHT - 41, ctx)
   return tile(width, ctx, layers)
+end
+
+-- A full ring with a text in its middle. progress is 0-1.
+function M.progressRing(size, thickness, progress, color, value, caption)
+  local middle = math.floor(size / 2)
+  local width = size - thickness * 2 - 12
+  local top = caption == "" and middle - 16 or middle - 24
+  return stack({ key = "progress-ring", width = size, height = size }, {
+    {
+      id = "ring",
+      height = size,
+      build = ui.ring,
+      props = { width = size, height = size, progress = progress, thickness = thickness, fill = color, track = "on_surface/0.14" },
+    },
+    text("value", thickness + 6, top, width, 32, { text = value, fontSize = #value > 6 and 18 or 26, fontWeight = "bold", color = "on_surface" }, "center"),
+    text("caption", thickness + 6, middle + 8, width, 18, { text = caption, fontSize = 12, color = SOFT_TEXT }, "center"),
+  })
 end
 
 -- Splits a group into widgets first and plain cards after them, both in their

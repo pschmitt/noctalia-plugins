@@ -1,6 +1,6 @@
 id = "pschmitt/ha"
 name = "Home Assistant"
-version = "0.20.0"
+version = "0.21.0"
 plugin_api = 63
 author = "pschmitt"
 license = "GPL-3.0-only"
@@ -105,6 +105,13 @@ label_key = "settings.bar_dynamic_widgets_first.label"
 description_key = "settings.bar_dynamic_widgets_first.description"
 default = false
 
+[[setting]]
+key = "bar_flyouts"
+type = "bool"
+label_key = "settings.bar_flyouts.label"
+description_key = "settings.bar_flyouts.description"
+default = true
+
 # Same runAction()/ACTIONS convention pschmitt/battery-icon uses for its own
 # five interaction settings, right down to the shared settings.action.*
 # description/option translation keys.
@@ -119,6 +126,7 @@ options = [
   { value = "refresh", label_key = "settings.action.options.refresh" },
   { value = "open_dashboard", label_key = "settings.action.options.open_dashboard" },
   { value = "control_entity", label_key = "settings.action.options.control_entity" },
+  { value = "flyout", label_key = "settings.action.options.flyout" },
   { value = "none", label_key = "settings.action.options.none" },
 ]
 
@@ -133,6 +141,7 @@ options = [
   { value = "refresh", label_key = "settings.action.options.refresh" },
   { value = "open_dashboard", label_key = "settings.action.options.open_dashboard" },
   { value = "control_entity", label_key = "settings.action.options.control_entity" },
+  { value = "flyout", label_key = "settings.action.options.flyout" },
   { value = "none", label_key = "settings.action.options.none" },
 ]
 
@@ -147,6 +156,7 @@ options = [
   { value = "refresh", label_key = "settings.action.options.refresh" },
   { value = "open_dashboard", label_key = "settings.action.options.open_dashboard" },
   { value = "control_entity", label_key = "settings.action.options.control_entity" },
+  { value = "flyout", label_key = "settings.action.options.flyout" },
   { value = "none", label_key = "settings.action.options.none" },
 ]
 
@@ -161,6 +171,7 @@ options = [
   { value = "refresh", label_key = "settings.action.options.refresh" },
   { value = "open_dashboard", label_key = "settings.action.options.open_dashboard" },
   { value = "control_entity", label_key = "settings.action.options.control_entity" },
+  { value = "flyout", label_key = "settings.action.options.flyout" },
   { value = "none", label_key = "settings.action.options.none" },
 ]
 
@@ -175,6 +186,7 @@ options = [
   { value = "refresh", label_key = "settings.action.options.refresh" },
   { value = "open_dashboard", label_key = "settings.action.options.open_dashboard" },
   { value = "control_entity", label_key = "settings.action.options.control_entity" },
+  { value = "flyout", label_key = "settings.action.options.flyout" },
   { value = "none", label_key = "settings.action.options.none" },
 ]
 
@@ -286,3 +298,15 @@ open_near_click = true
 dismiss_on_outside_click = true
 keyboard_focus = "exclusive"
 capture_keys = ["ctrl+k", "up", "down", "enter", "kp_enter"]
+
+[[panel]]
+id = "flyout"
+entry = "flyout.luau"
+width = 320
+height = "content"
+max_height = 460
+placement = "attached"
+position = "auto"
+open_near_click = true
+dismiss_on_outside_click = true
+keyboard_focus = "on_demand"

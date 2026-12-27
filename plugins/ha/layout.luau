@@ -494,6 +494,10 @@ function M.parse(text)
         elseif key == "total_entity_id" then
           local id = scalar(value)
           if type(id) == "string" and id ~= "" then barItem.total_entity_id = id end
+        elseif key == "details" then
+          local ids = scalar(value)
+          if type(ids) == "string" and ids ~= "" then ids = { ids } end
+          if type(ids) == "table" and #ids > 0 then barItem.details = ids end
         elseif key == "total_unit" then
           local unit = scalar(value)
           if type(unit) == "string" and unit ~= "" then barItem.total_unit = unit end
@@ -505,7 +509,7 @@ function M.parse(text)
           if type(icon) == "string" and icon ~= "" then barItem.icon = icon end
         elseif key == "widget" or key == "type" then
           local widget = scalar(value)
-          if widget == "text" or widget == "progress" or widget == "badge" then barItem.widget = widget end
+          if widget == "text" or widget == "progress" or widget == "badge" or widget == "icon" then barItem.widget = widget end
         elseif key == "color" then
           local color = scalar(value)
           if type(color) == "string" and color ~= "" then barItem.color = color end
@@ -689,6 +693,7 @@ function M.serialize(layout)
       lines[#lines + 1] = "  - entity_id: " .. quote(item.entity_id)
       lines[#lines + 1] = "    widget: " .. quote(item.widget or "text")
       if item.total_entity_id then lines[#lines + 1] = "    total_entity_id: " .. quote(item.total_entity_id) end
+      if item.details then lines[#lines + 1] = "    details: " .. quote(item.details) end
       if item.total_unit then lines[#lines + 1] = "    total_unit: " .. quote(item.total_unit) end
       if item.state_format then lines[#lines + 1] = "    state_format: " .. quote(item.state_format) end
       if item.icon then lines[#lines + 1] = "    icon: " .. quote(item.icon) end

@@ -4,7 +4,7 @@ Status and one-click toggle in the Noctalia bar for a small, explicitly chosen s
 
 | Bar | Panel |
 | --- | --- |
-| ![Row of Home Assistant entity icons in the bar.](./screenshots/bar.png) | ![Home Assistant panel with grouped lights, a fan, blinds, sensors and a thermostat.](./screenshots/panel.png) |
+| ![Home Assistant logo, a lamp, a temperature and the washer progress in the bar.](./screenshots/bar.png) | ![Home Assistant panel with grouped lights, a fan, blinds, sensors and a thermostat.](./screenshots/panel.png) |
 
 ## Why this exists
 
@@ -64,6 +64,35 @@ The panel header shows the real Home Assistant mark, a small connection status l
   - The header's **Edit** button switches the whole list into edit mode at once: every card's normal controls (toggle, cover buttons, sliders) hide and a rename (pencil) and remove (trash) button take their place, so there's no risk of nudging a light while trying to rename it. **Done** switches back. Renaming only overrides what this plugin displays; it never touches the entity in Home Assistant.
   - **Add entity** and **Section** appear in the edit footer. **Panel: Hide edit button** removes the header button and disables panel layout editing; it is off by default.
 - **Add entity** (via the footer's **+ Add** button) — a search box, independent Domain and Area dropdowns, and paginated results with an Add button per row. Selecting both a domain and an area combines them with AND semantics. Areas come from Home Assistant's own area registry (fetched once when the browser opens). **Load more** fetches another bounded page; it never fetches everything at once.
+
+### Popups
+
+| Lamp | Blinds | Appliance |
+| --- | --- | --- |
+| ![Popup with a lamp that fills up to its brightness, and color swatches.](./screenshots/popup-lamp.png) | ![Popup with a window whose blinds are partly down.](./screenshots/popup-blinds.png) | ![Popup with the time a washer has left.](./screenshots/popup-washer.png) |
+
+Click an entity's icon or progress in the bar to open a small popup with only its controls. Click it again to close it, or another icon to switch.
+
+- **Lights**: pull the lamp up and down to dim it, and pick a white tone or a color.
+- **Window coverings, thermostats**: the large widgets of the panel. Coverings also get buttons for a few positions (their `favorite_positions`, when set).
+- **Fans, media players, locks, switches**: their main controls. Sensors show their value.
+- **Appliances** (bar items with `widget: progress`): the time left, when it will be done, and the entities listed under `details`.
+
+Icons at the bottom switch to the other devices of the same section, and the ⋮ button opens the details in the panel. **Bar: Popup per icon** turns the popups off, and the click action **Open control entity popup** opens the one of the `bar_target` entity from anywhere on the widget. A key binding can open any of them: `noctalia msg panel-open pschmitt/ha:flyout light.desk_lamp`.
+
+In **Single icon** mode only the entities listed under `bar` have an icon of their own. `widget: icon` adds one without any text:
+
+```yaml
+bar:
+  - entity_id: light.desk_lamp
+    widget: icon
+  - entity_id: sensor.washer_status
+    widget: progress
+    state_template: "{{ states('sensor.washer_time_remaining') }}"
+    total_entity_id: sensor.washer_total_time
+    state_format: short_duration
+    details: [sensor.washer_temperature, sensor.washer_energy]
+```
 
 ### Launcher
 

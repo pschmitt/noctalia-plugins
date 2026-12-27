@@ -84,36 +84,6 @@ local function segment(entity)
   return ui.glyph({ name = shared.glyphFor(domain, entity.icon, entity.state), size = iconSize(), color = shared.iconColor(entity) })
 end
 
-local function durationSeconds(value, unit)
-  local numeric = tonumber(value)
-  if numeric ~= nil then
-    local unitName = shared.trim(unit):lower()
-    local factors = {
-      s = 1, sec = 1, second = 1, seconds = 1,
-      m = 60, min = 60, mins = 60, minute = 60, minutes = 60,
-      h = 3600, hr = 3600, hour = 3600, hours = 3600,
-    }
-    return numeric * (factors[unitName] or 1)
-  end
-  local text = shared.trim(value)
-  local hours, minutes, seconds = text:match("^(%d+):(%d+):(%d+)$")
-  if hours then return tonumber(hours) * 3600 + tonumber(minutes) * 60 + tonumber(seconds) end
-  local totalMinutes, remainingSeconds = text:match("^(%d+):(%d+)$")
-  if totalMinutes then return tonumber(totalMinutes) * 60 + tonumber(remainingSeconds) end
-  return nil
-end
-
-local function shortDuration(seconds)
-  seconds = math.max(0, math.floor(seconds))
-  if seconds >= 3600 then
-    local hours = math.floor(seconds / 3600)
-    local minutes = math.floor(seconds % 3600 / 60)
-    return minutes > 0 and (hours .. "h " .. minutes .. "m") or (hours .. "h")
-  end
-  if seconds >= 60 then return math.floor(seconds / 60) .. "m" end
-  return seconds .. "s"
-end
-
 local function tooltip()
   local rows = {}
   local sectioned = {}
@@ -147,42 +117,52 @@ local function tooltip()
   return rows
 end
 
+-- Clicking an icon opens the small popup of its entity.
+local function openFlyout(entityId)
+  noctalia.state.set("ha.flyout", { entity_id = entityId, at = noctalia.nowMs() })
+  local shown = noctalia.state.get("ha.flyout_open")
+  -- An open popup switches to the other entity by itself.
+  if type(shown) == "string" and shown ~= "" and shown ~= entityId then return end
+  noctalia.togglePanel("pschmitt/ha:flyout")
+end
+
+local function clickable(entityId, children, row)
+  local props = { key = "item-" .. entityId, align = "center", gap = 5 }
+  if shared.config("bar_flyouts", true) ~= false then
+    props.onClick = function() openFlyout(entityId) end
+    -- A clickable icon hides the tooltip of the whole widget.
+    local shown = noctalia.state.get("ha.flyout_open")
+    local hidden = row == nil or (type(shown) == "string" and shown ~= "")
+    props.tooltip = hidden and "" or (row.name or entityId) .. ": " .. shared.statusText(row)
+  end
+  return ui.row(props, children)
+end
+
 local function customBarItem(item)
-  local color = shared.colorFor(item.state)
+  local color = item.widget == "icon" and item.row and shared.iconColor(item.row) or shared.colorFor(item.state)
   local icon = ui.glyph({
     name = shared.glyphFor(shared.domainOf(item.entity_id), item.icon, item.state),
     size = iconSize(),
     color = color,
   })
-  local displayState = item.display_state or item.state or ""
-  if item.state_format == "short_duration" then
-    local seconds = durationSeconds(displayState)
-    if seconds ~= nil then displayState = shortDuration(seconds) end
-  end
-  local text = ui.label({ text = displayState, fontSize = 11, fontWeight = "semibold", color = color, maxLines = 1 })
-  if item.widget == "progress" then
-    local percentage = tonumber(item.display_state or item.state)
-    if item.total_state ~= nil then
-      local remaining = durationSeconds(item.display_state or item.state)
-      local total = durationSeconds(item.total_state, item.total_unit)
-      percentage = remaining ~= nil and total ~= nil and total > 0
-        and ((total - remaining) / total * 100) or nil
-    end
-    local nodes = { icon }
-    if percentage ~= nil then
-      nodes[#nodes + 1] = ui.progress({
-        progress = math.max(0, math.min(100, percentage)) / 100,
+  if item.widget == "icon" then return clickable(item.entity_id, { icon }, item.row) end
+  local progress = shared.barProgress(item)
+  local text = ui.label({ text = progress.text, fontSize = 11, fontWeight = "semibold", color = color, maxLines = 1 })
+  if item.widget == "progress" and progress.fraction ~= nil then
+    return clickable(item.entity_id, {
+      icon,
+      ui.progress({
+        progress = progress.fraction,
         fill = color,
         track = "on_surface/0.16",
         width = 28,
         height = 5,
         radius = 6,
-      })
-    end
-    nodes[#nodes + 1] = text
-    return ui.row({ align = "center", gap = 5 }, nodes)
+      }),
+      text,
+    }, item.row)
   end
-  return ui.row({ align = "center", gap = 5 }, { icon, text })
+  return clickable(item.entity_id, { icon, text }, item.row)
 end
 
 local function badgeConfig()
@@ -285,7 +265,7 @@ local function render(updateTooltip)
       if item.visible and item.widget ~= "badge" then customIds[item.entity_id] = true end
     end
     for _, entity in ipairs(entities) do
-      if not customIds[entity.entity_id] then children[#children + 1] = segment(entity) end
+      if not customIds[entity.entity_id] then children[#children + 1] = clickable(entity.entity_id, { segment(entity) }, entity) end
     end
     for _, item in ipairs(barItems) do
       if item.visible and item.widget ~= "badge" then children[#children + 1] = customBarItem(item) end
@@ -300,7 +280,9 @@ local function render(updateTooltip)
   local gap = tonumber(shared.config("bar_spacing", 6)) or 6
   barWidget.render(ui.row({ align = "center", gap = gap }, children))
   if updateTooltip then
-    barWidget.setTooltip(tooltip())
+    -- It would cover the popup right below the bar.
+    local shown = noctalia.state.get("ha.flyout_open")
+    barWidget.setTooltip(type(shown) == "string" and shown ~= "" and "" or tooltip())
   end
   local animating = animationActive()
   if animating ~= lastAnimating then
@@ -318,6 +300,8 @@ noctalia.state.watch("ha.status", function(value)
   applyStatus(value)
   render(true)
 end)
+
+noctalia.state.watch("ha.flyout_open", function() render(true) end)
 
 function update()
   if not animationActive() then return end
@@ -344,6 +328,9 @@ local ACTIONS = {
   panel = function() noctalia.togglePanel("pschmitt/ha:panel") end,
   refresh = function() sendCommand({ action = "refresh" }) end,
   open_dashboard = function() sendCommand({ action = "open_dashboard" }) end,
+  flyout = function()
+    if barTargetEntity then openFlyout(barTargetEntity) end
+  end,
 }
 
 local DEFAULT_CONTROL_ACTIONS = {

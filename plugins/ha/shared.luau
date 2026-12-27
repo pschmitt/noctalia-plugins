@@ -448,4 +448,54 @@ function M.parseIsoTimestamp(ts)
   return os.time({ year = y, month = mo, day = d, hour = h, min = mi, sec = s })
 end
 
+function M.durationSeconds(value, unit)
+  local numeric = tonumber(value)
+  if numeric ~= nil then
+    local unitName = M.trim(unit):lower()
+    local factors = {
+      s = 1, sec = 1, second = 1, seconds = 1,
+      m = 60, min = 60, mins = 60, minute = 60, minutes = 60,
+      h = 3600, hr = 3600, hour = 3600, hours = 3600,
+    }
+    return numeric * (factors[unitName] or 1)
+  end
+  local text = M.trim(value)
+  local hours, minutes, seconds = text:match("^(%d+):(%d+):(%d+)$")
+  if hours then return tonumber(hours) * 3600 + tonumber(minutes) * 60 + tonumber(seconds) end
+  local totalMinutes, remainingSeconds = text:match("^(%d+):(%d+)$")
+  if totalMinutes then return tonumber(totalMinutes) * 60 + tonumber(remainingSeconds) end
+  return nil
+end
+
+function M.shortDuration(seconds)
+  seconds = math.max(0, math.floor(seconds))
+  if seconds >= 3600 then
+    local hours = math.floor(seconds / 3600)
+    local minutes = math.floor(seconds % 3600 / 60)
+    return minutes > 0 and (hours .. "h " .. minutes .. "m") or (hours .. "h")
+  end
+  if seconds >= 60 then return math.floor(seconds / 60) .. "m" end
+  return seconds .. "s"
+end
+
+-- What a text or progress item of the bar shows: its text, the seconds left
+-- when its state is a duration, and how far it is (0-1) when that is known.
+function M.barProgress(item)
+  local shown = item.display_state or item.state or ""
+  local seconds = nil
+  if item.total_state ~= nil or item.state_format == "short_duration" then seconds = M.durationSeconds(shown) end
+  local fraction = nil
+  if item.widget == "progress" then
+    local percentage = tonumber(shown)
+    if item.total_state ~= nil then
+      local total = M.durationSeconds(item.total_state, item.total_unit)
+      percentage = seconds ~= nil and total ~= nil and total > 0 and (total - seconds) / total * 100 or nil
+    end
+    if percentage ~= nil then fraction = math.max(0, math.min(100, percentage)) / 100 end
+  end
+  local text = tostring(shown)
+  if seconds ~= nil and item.state_format == "short_duration" then text = M.shortDuration(seconds) end
+  return { text = text, seconds = seconds, fraction = fraction }
+end
+
 return M

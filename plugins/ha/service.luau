@@ -366,6 +366,7 @@ local function queryIds()
   for _, item in ipairs(layoutBarItems) do
     ids[item.entity_id] = true
     if type(item.total_entity_id) == "string" then ids[item.total_entity_id] = true end
+    for _, detailId in ipairs(item.details or {}) do ids[detailId] = true end
   end
   for entityId in pairs(conditionEntityIds()) do ids[entityId] = true end
   for _, rule in ipairs(attentionRules) do ids[rule.entity_id] = true end
@@ -723,7 +724,26 @@ local function refresh()
       for _, item in ipairs(layoutBarItems) do
         local row = byId[item.entity_id]
         if row then
+          -- The popup of the item needs all of it.
+          if labels[item.entity_id] and labels[item.entity_id] ~= "" then row.name = labels[item.entity_id] end
+          local details = {}
+          for _, detailId in ipairs(item.details or {}) do
+            local detail = byId[detailId]
+            if detail then
+              details[#details + 1] = {
+                entity_id = detailId,
+                state = detail.state,
+                display_state = detail.display_state,
+                name = labels[detailId] or detail.name,
+                icon = icons[detailId] or detail.icon,
+                device_class = detail.device_class,
+                unit_of_measurement = detail.unit_of_measurement,
+              }
+            end
+          end
           barRows[#barRows + 1] = {
+            row = row,
+            details = details,
             entity_id = item.entity_id,
             state = row.state,
             display_state = row.display_state,

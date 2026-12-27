@@ -1936,53 +1936,17 @@ local function entityRow(entity, isOther, isSelected)
 end
 
 local function entityWidget(entity, width, isSelected)
-  local entityId = entity.entity_id
-  local domain = shared.domainOf(entityId)
-  local pending = pendingActions[entityId]
-  local on = shared.isOn(entity.state)
-  if pending and pending.checked ~= nil then on = pending.checked end
-  local ctx = {
-    key = entityCardKey(entityId),
+  local pending = pendingActions[entity.entity_id]
+  return levels.widget(entity, width, {
+    key = entityCardKey(entity.entity_id),
     selected = isSelected,
-    on = on,
+    pending = pending,
     busyGlyph = pending ~= nil and pendingGlyph() or nil,
-    openDetails = function() openDetails(entityId) end,
+    beginPending = function(opts) beginPending(entity, opts) end,
+    send = sendCommand,
+    openDetails = function() openDetails(entity.entity_id) end,
     openMenu = function() openEntityContextMenu(entity, false) end,
-    toggle = function()
-      beginPending(entity, { checked = not on, action = "toggle" })
-      sendCommand({ action = "toggle", entity_id = entityId })
-    end,
-  }
-  if domain == "light" then
-    local actual = shared.isOn(entity.state) and brightnessPercent(entity) or 0
-    levels.rememberBrightness(entityId, actual)
-    -- Turning on restores the previous brightness; show that until HA answers.
-    if pending and pending.checked == true and actual == 0 then actual = levels.rememberedBrightness(entityId) end
-    ctx.level = levels.value(entityId, actual)
-    if levels.has(entityId) then ctx.on = ctx.level > 0 end
-    ctx.slider = levels.slider(entityId, ctx.level, {
-      instant = true,
-      command = function(value) return { action = "set_brightness", entity_id = entityId, value = (value / 100) * 255 } end,
-      read = function(row) return shared.isOn(row.state) and brightnessPercent(row) or 0 end,
-    })
-    return widgets.light(entity, width, ctx)
-  elseif domain == "climate" then
-    ctx.target = levels.climateTarget(entity)
-    ctx.step = function(direction) levels.stepClimate(entity, direction) end
-    return widgets.climate(entity, width, ctx)
-  end
-  ctx.position = levels.value(entityId, tonumber(entity.position))
-  ctx.slider = levels.slider(entityId, ctx.position, {
-    instant = false,
-    command = function(value) return { action = "set_cover_position", entity_id = entityId, value = value } end,
-    read = function(row) return row.position end,
   })
-  ctx.command = function(command)
-    levels.clear(entityId)
-    beginPending(entity, { action = "cover:" .. command })
-    sendCommand({ action = "cover", entity_id = entityId, command = command })
-  end
-  return widgets.cover(entity, width, ctx)
 end
 
 local function listView()
