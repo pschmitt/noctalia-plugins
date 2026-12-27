@@ -96,7 +96,7 @@ local function setField(object, key, value)
 end
 
 function M.parse(text)
-  local result = { entities = {}, entity_conditions = {}, entity_remotes = {}, panel_controls = {}, domain_controls = {}, sections = {}, labels = {}, icons = {}, state_attributes = {}, state_templates = {}, favorite_positions = {}, bar_items = {}, bar_icon = nil, bar_target = nil, bar_actions = {}, automations = {} }
+  local result = { entities = {}, entity_conditions = {}, entity_remotes = {}, panel_controls = {}, domain_controls = {}, sections = {}, labels = {}, icons = {}, state_attributes = {}, state_templates = {}, favorite_positions = {}, bar_items = {}, bar_icon = nil, bar_target = nil, bar_actions = {}, automations = {}, attention = {} }
   local mode = nil
   local section = nil
   local subsection = nil
@@ -109,6 +109,7 @@ function M.parse(text)
   local automationEntry = nil
   local automationTrigger = nil
   local automationAction = nil
+  local attentionRule = nil
 
   for rawLine in tostring(text or ""):gmatch("[^\n]+") do
     rawLine = rawLine:gsub("\r$", "")
@@ -129,6 +130,7 @@ function M.parse(text)
         automationEntry = nil
         automationTrigger = nil
         automationAction = nil
+        attentionRule = nil
         if key == "entities" then
           if inline ~= "" then addUnique(result.entities, scalar(inline)) end
         elseif key == "bar_icon" then
@@ -518,6 +520,14 @@ function M.parse(text)
         if key == "entity" or key == "state" or key == "not" or key == "for" then
           barItem.conditions[key] = scalar(value)
         end
+      elseif mode == "attention" and (indent == 2 or indent == 4) then
+        local inline = indent == 2 and content:match("^%-%s*(.*)$") or nil
+        if inline then
+          attentionRule = {}
+          result.attention[#result.attention + 1] = attentionRule
+        end
+        local key, value = (inline or content):match("^([%w_]+):%s*(.*)$")
+        if attentionRule and key then attentionRule[key] = scalar(value) end
       elseif mode == "labels" and indent == 2 then
         local key, value = content:match("^([^:]+):%s*(.*)$")
         if key and value ~= "" then

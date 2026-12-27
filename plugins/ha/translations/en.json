@@ -16,6 +16,7 @@
     "panel_search_position": { "label": "Panel: Entity search position", "description": "Choose where the optional entity search bar appears. At the bottom, it remains visible while the entity list scrolls.", "top": "Top", "bottom": "Bottom" },
     "panel_widgets": { "label": "Panel: Show visual widgets", "description": "Show lights, heating and blinds as widgets you can drag instead of plain cards." },
     "panel_compact": { "label": "Panel: Compact mode", "description": "Use slim widgets and tighter cards to fit more on the screen." },
+    "panel_recent_first": { "label": "Panel: Last used section first", "description": "Open the panel with the section you last controlled something in at the top, expanded." },
     "panel_preserve_state": { "label": "Panel: Preserve state between openings", "description": "Keep the main search term, section collapse state, and open entity details page when the panel is closed and reopened." },
     "bar_icon_size": { "label": "Bar: Icon size", "description": "Bar icon size in pixels." },
     "bar_spacing": { "label": "Bar: Spacing", "description": "Gap between entity icons in the bar." },

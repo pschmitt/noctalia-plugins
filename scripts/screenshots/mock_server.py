@@ -272,10 +272,9 @@ HA_ENTITIES: dict[str, dict] = {
     },
     "lock.front_door": {
         "entity_id": "lock.front_door",
-        "state": "locked",
+        "state": "unlocked",
         "attributes": {
             "friendly_name": "Front Door",
-            "icon": "mdi:lock",
         },
     },
     "sensor.office_temperature": {
@@ -319,6 +318,8 @@ def apply_ha_service(service: str, data: dict) -> None:
     elif service == "cover/set_cover_position":
         attrs["current_position"] = data["position"]
         ent["state"] = "open" if data["position"] > 0 else "closed"
+    elif service in ("lock/lock", "lock/unlock"):
+        ent["state"] = service.split("/")[1] + "ed"
 
 
 class HAMockHandler(BaseHTTPRequestHandler):

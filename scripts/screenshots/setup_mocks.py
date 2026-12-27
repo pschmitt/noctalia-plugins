@@ -795,6 +795,11 @@ sections:
       - entity_id: switch.espresso_machine
       - entity_id: lock.front_door
       - entity_id: sensor.home_power
+
+attention:
+  - entity_id: lock.front_door
+    state: unlocked
+    message: Front door is unlocked
 """,
         encoding="utf-8",
     )

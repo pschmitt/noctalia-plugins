@@ -169,6 +169,7 @@ local function applyStatus(status)
   lastRefreshedAt = status.refreshed_at
   reconcilePendingFromEntities(entities)
   levels.reconcile(entities)
+  widgets.overview.setAttention(status.attention)
 end
 
 applyLayout(noctalia.state.get("ha.layout"))
@@ -343,7 +344,7 @@ local function handleSelectOrOpen()
   if selected then
     if selected.type == "section" then
       local isCollapsed = collapsedSections[selected.key]
-      if isCollapsed == nil then isCollapsed = selected.section.collapsed == true end
+      if isCollapsed == nil then isCollapsed = widgets.overview.startsCollapsed(selected.section) end
       collapsedSections[selected.key] = not isCollapsed
       requestRender()
       return
@@ -361,7 +362,7 @@ local function handleSelectOrOpen()
   if #visibleItems > 0 and visibleItems[1].type == "section" then
     local first = visibleItems[1]
     local isCollapsed = collapsedSections[first.key]
-    if isCollapsed == nil then isCollapsed = first.section.collapsed == true end
+    if isCollapsed == nil then isCollapsed = widgets.overview.startsCollapsed(first.section) end
     collapsedSections[first.key] = not isCollapsed
     requestRender()
     return
@@ -2056,7 +2057,7 @@ local function listView()
       end
       local key = tostring(index) .. ":" .. tostring(section.name)
       local collapsed = collapsedSections[key]
-      if collapsed == nil then collapsed = section.collapsed == true end
+      if collapsed == nil then collapsed = widgets.overview.startsCollapsed(section) end
       if searchActive then collapsed = false end
 
       local matchingEntities = {}
@@ -2224,9 +2225,28 @@ local function listView()
       content[#content + 1] = ui.column({ key = "ha-section-" .. tostring(index) .. ":" .. (editMode and "edit" or "view"), gap = 4 }, children)
     end
 
+    local needsAttention = {}
+    if not editMode and not searchActive then
+      for _, item in ipairs(widgets.overview.attention()) do
+        local id = item.row.entity_id
+        local itemIndex = #currentVisible + 1
+        needsAttention[id] = true
+        currentVisible[itemIndex] = { type = "entity", entityId = id, scrollKey = widgets.overview.attentionKey(id) }
+        content[#content + 1] = widgets.overview.attentionCard(item, {
+          selected = selectedItemIndex == itemIndex,
+          busyGlyph = pendingActions[id] ~= nil and pendingGlyph() or nil,
+          openDetails = function() openDetails(id) end,
+          run = function(command)
+            beginPending(item.row, { action = "attention" })
+            sendCommand(command)
+          end,
+        })
+      end
+    end
+
     local ungrouped = {}
     for _, id in ipairs(configuredEntities) do
-      if not sectionEntities[id] and not hidden[id] and matches(rowFor(id)) then
+      if not sectionEntities[id] and not needsAttention[id] and not hidden[id] and matches(rowFor(id)) then
         ungrouped[#ungrouped + 1] = id
         localMatchCount += 1
         shown[id] = true
@@ -2245,9 +2265,13 @@ local function listView()
       content[#content + 1] = entityRow(rowFor(id), false, registerUngrouped(id))
     end
     if editMode then content[#content + 1] = entityDropZone(0) end
-    for index, section in ipairs(sections) do
-      if editMode then content[#content + 1] = sectionDropZone(index) end
-      sectionView(section, index)
+    if editMode then
+      for index, section in ipairs(sections) do
+        content[#content + 1] = sectionDropZone(index)
+        sectionView(section, index)
+      end
+    else
+      for _, index in ipairs(widgets.overview.sectionOrder(sections)) do sectionView(sections[index], index) end
     end
     if editMode then content[#content + 1] = sectionDropZone(#sections + 1) end
 
@@ -2697,6 +2721,9 @@ end
 
 function onOpen()
   panelOpen = true
+  widgets.overview.setRecentSection(
+    noctalia.getConfig("panel_recent_first") ~= false and noctalia.state.get("ha.recent_section") or nil
+  )
   pendingActions = {}
   colorPreviews = {}
   pendingSearchQuery = nil

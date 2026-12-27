@@ -1,6 +1,6 @@
 id = "pschmitt/ha"
 name = "Home Assistant"
-version = "0.18.0"
+version = "0.19.0"
 plugin_api = 63
 author = "pschmitt"
 license = "GPL-3.0-only"
@@ -225,6 +225,13 @@ options = [
   { value = "top", label_key = "settings.panel_search_position.top" },
   { value = "bottom", label_key = "settings.panel_search_position.bottom" },
 ]
+
+[[setting]]
+key = "panel_recent_first"
+type = "bool"
+label_key = "settings.panel_recent_first.label"
+description_key = "settings.panel_recent_first.description"
+default = true
 
 [[setting]]
 key = "panel_preserve_state"

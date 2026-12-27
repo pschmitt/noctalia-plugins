@@ -43,6 +43,8 @@ What each bar interaction does is independently configurable -- **Bar: Left/Righ
 The panel header shows the real Home Assistant mark, a small connection status line (a colored dot + Connecting…/Connected/Error, with a small external-link button that opens Home Assistant itself in the desktop's default browser -- **Panel: Home Assistant link path**, default `/`, picks what page), an **Edit** button and a settings button. The panel itself has two views:
 
 - **My entities** — the configured list, each entity in its own card, showing its current state and domain-appropriate controls:
+  - **Needs attention**: entities that match an `attention` rule of `ha.yaml`, such as an unlocked front door, are shown first, with a button that locks, closes or turns them off. See [Declarative layout and state](#declarative-layout-and-state).
+  - **Last used section first**: the panel opens with the section you last controlled something in at the top, expanded. The other sections keep their order, and nothing moves while the panel is open. Turn this off with **Panel: Last used section first**.
   - **Widgets**: lights, thermostats and window coverings are drawn as visual widgets, two or three side by side at the top of their section, when a section has at least two of them. A lamp fills up with its brightness in its own color: drag it up or down, or click the icon to switch it. The mouse wheel over a lamp dims it in 5% steps. The heating dial shows the target and current temperature, with buttons for the target. The blinds hang in a window: drag them to a position; covers without position support open with a click on the upper half and close with a click on the lower half, and a stop button appears while they move. Garage doors, gates and doors, entities with custom `panel_controls`, search results and edit mode keep the plain cards. **Panel: Show visual widgets** turns the widgets off. **Panel: Compact mode** (on by default) makes them slim tiles, two per row, with these changes: a lamp is dragged sideways from anywhere on the tile, and a tap on its icon switches it. Pull window coverings up or down to set a position, or click them to open or close them; the arrows always open or close, and a right-click on them shows the menu. A single widget then becomes a tile too, and cards get less padding.
   - Section headers show small glyphs for the entities in that section that are currently active, with an overflow count when needed.
   - If **Panel: Show entity search** is enabled, the main view has a search bar that fuzzy-matches multi-term queries across names, entity IDs, sections, and displayed states (ranking actionable domains such as lights and switches ahead of sensors). Prefix a query with a domain and dot to restrict results, for example `light.marr` matches lights whose names or entity IDs contain “marr”, and `light.` lists lights. A colored domain chip marks the active domain qualifier. Sections with matches expand while searching and return to their configured collapse state when the query is cleared. **Panel: Entity search position** places the search at the top or bottom (the bottom position stays visible while the entity list scrolls). Search results from Home Assistant are queried live (debounced while typing) and unconfigured matches appear below the configured results under **Other** (capped at 25 rows); opening one fetches its live state and shows the same domain-specific details and controls as a configured entity, without adding it to the layout. Its details view offers **Add to dashboard** when you decide to keep it. **Panel: Preserve state between openings** controls whether the main search term, section collapse state, and open entity details page survive closing and reopening the panel.
@@ -133,9 +135,36 @@ another entity's current state; use `not: true` to invert it. `if` is accepted
 as a shorthand alias when reading a hand-written file, but the plugin writes
 `conditions`. The condition entity is queried together with the selected
 entities, so this remains bounded and does not fetch all of HA. Section-less
-entities are shown first, followed by sections in file order. `collapsed` is
+entities are shown first, followed by the last used section and the other
+sections in file order. `collapsed` is
 the initial state for each panel open; clicking a section header changes it
 for the current panel session.
+
+The optional top-level `attention` list names what should catch your eye at the
+top of the panel. A rule shows its entity while all of its tests match:
+
+```yaml
+attention:
+  - entity_id: lock.example_front_door
+    state: unlocked
+    message: Front door is unlocked
+  - entity_id: cover.example_garage
+    state: closed
+    not: true
+    for: "00:10:00"
+  - entity_id: sensor.example_freezer_temperature
+    above: -15
+```
+
+`state` takes one state or a list such as `[open, opening]`, and `not: true`
+inverts it. `above` and `below` compare a numeric state. `for` (`HH:MM:SS`,
+`MM:SS` or seconds) waits until the state has been unchanged for that long; it
+needs `state`. `message` replaces the entity's name. The entity does not have to
+be part of the panel. Matching entities that belong to a section also stay there.
+Locks, covers, lights, switches and fans get a button that locks, closes or turns
+them off; nothing can be unlocked or opened from here by accident. The rules are
+always read from `~/.config/noctalia/ha.yaml`, also when the panel has saved a
+layout of its own.
 
 The optional top-level `bar` list defines dedicated status widgets independently
 of the panel entity list. Each item names an `entity_id`, may include a

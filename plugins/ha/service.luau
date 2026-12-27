@@ -9,6 +9,7 @@
 
 local shared = require("./shared.luau")
 local layoutFile = require("./layout.luau")
+local overview = require("./overview.luau")
 
 local generation = 0
 local statusRequestActive = false
@@ -89,6 +90,7 @@ end
 -- changes in the panel without mutating a Home Manager-managed config file.
 local CONFIG_FILE = "ha.yaml"
 local STATE_FILE = "layout.yaml"
+local RECENT_SECTION_FILE = "recent-section"
 
 local configuredEntities = {}
 local sections = {}
@@ -106,6 +108,8 @@ local layoutBarIcon = nil
 local barTargetEntity = nil
 local barActions = {}
 local automations = {}
+local attentionRules = {}
+local recentSection = nil
 local currentRows = {}
 local layoutLoadGeneration = 0
 local entitySearchGeneration = 0
@@ -133,6 +137,7 @@ local DETAILS_REFRESH_INTERVAL_MS = 2000
 local currentStatus = {
   entities = {},
   bar_items = {},
+  attention = {},
   hidden = {},
   section_visibility = {},
   error = "",
@@ -144,6 +149,7 @@ local function publishStatus(patch)
   if type(patch) == "table" then
     if patch.entities ~= nil then currentStatus.entities = patch.entities end
     if patch.bar_items ~= nil then currentStatus.bar_items = patch.bar_items end
+    if patch.attention ~= nil then currentStatus.attention = patch.attention end
     if patch.hidden ~= nil then currentStatus.hidden = patch.hidden end
     if patch.section_visibility ~= nil then currentStatus.section_visibility = patch.section_visibility end
     if patch.error ~= nil then currentStatus.error = patch.error end
@@ -153,6 +159,7 @@ local function publishStatus(patch)
   noctalia.state.set("ha.status", {
     entities = currentStatus.entities,
     bar_items = currentStatus.bar_items,
+    attention = currentStatus.attention,
     hidden = currentStatus.hidden,
     section_visibility = currentStatus.section_visibility,
     error = currentStatus.error,
@@ -295,6 +302,18 @@ local function readLayoutAsync(path, callback)
   end
 end
 
+-- The panel cannot edit these, so they always come from the declarative file.
+local function applyAttention(layout)
+  attentionRules = {}
+  for _, rule in ipairs(layout and layout.attention or {}) do
+    if overview.validRule(rule) then
+      attentionRules[#attentionRules + 1] = rule
+    else
+      noctalia.log("ha: ignoring an attention rule without entity_id or without state, above or below")
+    end
+  end
+end
+
 local function loadLayoutAsync(onDone)
   layoutLoadGeneration += 1
   local loadGen = layoutLoadGeneration
@@ -303,14 +322,10 @@ local function loadLayoutAsync(onDone)
   -- state overlay is removed.
   readLayoutAsync(statePath(), function(stateLayout)
     if loadGen ~= layoutLoadGeneration then return end
-    if stateLayout then
-      applyLayout(stateLayout)
-      if onDone then onDone() end
-      return
-    end
     readLayoutAsync(configPath(), function(configLayout)
       if loadGen ~= layoutLoadGeneration then return end
-      applyLayout(configLayout or emptyLayout())
+      applyAttention(configLayout)
+      applyLayout(stateLayout or configLayout or emptyLayout())
       if onDone then onDone() end
     end)
   end)
@@ -353,6 +368,7 @@ local function queryIds()
     if type(item.total_entity_id) == "string" then ids[item.total_entity_id] = true end
   end
   for entityId in pairs(conditionEntityIds()) do ids[entityId] = true end
+  for _, rule in ipairs(attentionRules) do ids[rule.entity_id] = true end
   for _, automation in ipairs(automations) do
     for _, trigger in ipairs(automation.triggers or {}) do
       local triggerIds = trigger.entity_id
@@ -619,6 +635,7 @@ local function refresh()
     publishStatus({
       entities = {},
       bar_items = {},
+      attention = {},
       hidden = {},
       section_visibility = {},
       error = "",
@@ -649,6 +666,7 @@ local function refresh()
       publishStatus({
         entities = {},
         bar_items = {},
+        attention = {},
         hidden = {},
         section_visibility = {},
         error = "",
@@ -724,6 +742,7 @@ local function refresh()
       publishStatus({
         entities = visibleRows,
         bar_items = barRows,
+        attention = overview.evaluate(attentionRules, byId, conditionMatches, labels, icons),
         hidden = hidden,
         section_visibility = sectionVisibility,
         error = "",
@@ -1873,8 +1892,25 @@ end
 
 -- ── Commands + lifecycle ─────────────────────────────────────────────────────
 
+local function publishRecentSection(name)
+  recentSection = name
+  noctalia.state.set("ha.recent_section", name)
+end
+
+-- Remembers the section of a controlled entity; the file is only written when
+-- another section is used.
+local function noteUse(entityId)
+  local index = sectionIndexOf(entityId)
+  local section = index and sections[index] or nil
+  if not section or section.name == recentSection then return end
+  publishRecentSection(section.name)
+  local dir = noctalia.pluginDataDir()
+  if dir then noctalia.writeFile(dir .. "/" .. RECENT_SECTION_FILE, section.name) end
+end
+
 noctalia.state.watch("ha.command", function(command)
   if type(command) ~= "table" then return end
+  if overview.USE_ACTIONS[command.action] then noteUse(command.entity_id) end
   if command.action == "refresh" then
     refresh()
   elseif command.action == "search" then
@@ -2028,4 +2064,12 @@ function onIpc(event)
 end
 
 noctalia.setUpdateInterval(intervalMs())
+do
+  local dir = noctalia.pluginDataDir()
+  if dir then
+    noctalia.readFileAsync(dir .. "/" .. RECENT_SECTION_FILE, function(data)
+      if type(data) == "string" and recentSection == nil then publishRecentSection(shared.trim(data)) end
+    end)
+  end
+end
 loadLayoutAsync(refresh)
