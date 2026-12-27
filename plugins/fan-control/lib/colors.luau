@@ -50,9 +50,7 @@ function M.temperatureColor(snap)
 end
 
 -- The color color_trigger currently resolves to, independent of whether the
--- icon/text actually get tinted with it — that's colorize_icon/
--- colorize_text, applied by the caller (M.icon/M.text below). Full blast is
--- deliberately excluded: it must not disguise the temperature state.
+-- icon/text actually get tinted with it.
 function M.ruleColor(snap)
   local trigger = noctalia.getConfig("color_trigger")
   if trigger == "temp" then
@@ -70,23 +68,6 @@ function M.ruleColor(snap)
   return M.modeColor(snap)
 end
 
-function M.icon(snap)
-  if noctalia.getConfig("colorize_icon") == false then
-    return "on_surface"
-  end
-  return M.ruleColor(snap)
-end
-
-function M.text(snap)
-  if noctalia.getConfig("colorize_text") == false then
-    return "on_surface"
-  end
-  return M.ruleColor(snap)
-end
-
--- The bar's "Color by: Fan mode" reflects the selected fan mode, including
--- Full blast. Panel thermal indicators deliberately keep M.ruleColor() so a
--- manual override never masks the configured temperature/RPM thresholds.
 function M.barColor(snap, colorizeSetting)
   if noctalia.getConfig(colorizeSetting) == false then
     return "on_surface"

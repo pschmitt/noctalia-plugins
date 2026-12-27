@@ -4,16 +4,15 @@
 -- Fuzzy-search the monitored folders; Enter triggers a rescan of the
 -- selected folder.
 
-local statusIcon = require("./lib/status_icon.luau")
 local rowIcons = require("./lib/row_icons.luau")
 
-local function decodeSnapshot()
-  local encoded = noctalia.state.get("st.snapshot")
-  return encoded and noctalia.json.decode(encoded) or nil
+local function readSnapshot()
+  local snap = noctalia.state.get("st.snapshot")
+  return type(snap) == "table" and snap or nil
 end
 
 function onQuery(text)
-  local snapshot = decodeSnapshot()
+  local snapshot = readSnapshot()
   if not snapshot or #snapshot.folders == 0 then
     launcher.setResults(text, {
       { id = "noop", title = noctalia.tr("panel.no-folders"), glyph = "cloud-question" },
@@ -54,10 +53,13 @@ function onActivate(id)
     return
   end
   cmdNonce += 1
-  noctalia.state.set("st.cmd", noctalia.json.encode({ n = cmdNonce, action = "rescan", folder = id }))
+  noctalia.state.set("st.cmd", {
+    n = `{noctalia.nowMs()}-{cmdNonce}`,
+    action = "rescan",
+    folder = id,
+  })
   noctalia.notify(
     noctalia.tr("toast.title"),
-    noctalia.tr("launcher.rescan-started", { id = id }),
-    `{noctalia.pluginDir()}/{statusIcon.path("syncing")}`
+    noctalia.tr("launcher.rescan-started", { id = id })
   )
 end

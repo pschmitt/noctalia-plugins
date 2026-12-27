@@ -4,12 +4,104 @@
 -- terminal or charging bolt) via ImageMagick whenever the charge level,
 -- power state, or relevant settings change.
 --
--- The bar-widget ui.* framework (row/column/box/label, all pure flex
--- layout) has no overlay/z-stack primitive, and even Noctalia's own
--- built-in "graphic" battery display mode places its percentage label
--- beside the icon, not on top of it (confirmed against battery_widget.cpp
--- upstream). A live-generated bitmap is the only way to draw the number
--- literally inside the shape instead of next to it.
+-- The bar-widget ui.* framework has no overlay/z-stack primitive, and even
+-- Noctalia's built-in "graphic" battery display places its percentage beside
+-- the icon rather than inside it. A live-generated bitmap is the only way to
+-- draw the number literally inside the shape.
+
+-- Noctalia caps async work per plugin entry (4 file reads, 8 commands) and
+-- across all plugins (32 commands). Beyond a cap the call returns false and
+-- never runs its callback, which would leave a poll in flight forever. Queue
+-- up to the per-entry cap and report a refused call as a failed one.
+local function limitAsync(start, limit, refused)
+  local active, head, tail = 0, 1, 0
+  local waiting = {}
+  local launch
+
+  local function pump()
+    while active < limit and head <= tail do
+      local job = waiting[head]
+      waiting[head] = nil
+      head += 1
+      launch(job[1], job[2], job[3])
+    end
+  end
+
+  launch = function(target, callback, timeoutMs)
+    active += 1
+    local function done(...)
+      active -= 1
+      pump()
+      callback(...)
+    end
+    if not start(target, done, timeoutMs) then
+      done(refused())
+    end
+  end
+
+  return function(target, callback, timeoutMs)
+    tail += 1
+    waiting[tail] = { target, callback, timeoutMs }
+    pump()
+  end
+end
+
+local runAsync = limitAsync(noctalia.runAsync, 8, function()
+  return { exitCode = -1, stdout = "", stderr = "too many commands in flight" }
+end)
+
+local readFileAsync = limitAsync(function(path, callback)
+  return noctalia.readFileAsync(path, callback)
+end, 4, function()
+  return nil, "too many reads in flight"
+end)
+
+local SYSFS_ROOT = noctalia.getenv("NOCTALIA_SYSFS_ROOT") or ""
+
+local function bin(subst, fallback)
+  if subst:find("@", 1, true) then
+    return fallback
+  end
+  return subst
+end
+
+local MAGICK_BIN = bin("@magick@", "magick")
+local FONT_PATH = bin("@font@", "DejaVu-Sans-Bold")
+local PKEXEC_BIN = bin("@pkexec@", "pkexec")
+local POWERPROFILESCTL_BIN = bin("@powerprofilesctl@", "powerprofilesctl")
+local RYZENADJ_TDP_BIN = bin("@ryzenadj_tdp@", "ryzenadj-tdp")
+local BUSCTL_BIN = bin("@busctl@", "busctl")
+local SYSTEMCTL_BIN = bin("@systemctl@", "systemctl")
+local SYSTEMD_INHIBIT_BIN = bin("@systemd_inhibit@", "systemd-inhibit")
+local SYSTEMD_RUN_BIN = bin("@systemd_run@", "systemd-run")
+local SLEEP_BIN = bin("@sleep@", "sleep")
+local STDBUF_BIN = bin("@stdbuf@", "stdbuf")
+local UPOWER_BIN = bin("@upower@", "upower")
+local FIND_BIN = bin("@find@", "find")
+
+local STATE_KEY = "battery_icon.state"
+local COMMAND = "battery_icon.command"
+local CAFFEINE_FALLBACK_UNIT = "noctalia-battery-caffeine"
+
+local POWER_PROFILES = {
+  ["power-saver"] = true,
+  balanced = true,
+  performance = true,
+}
+local PROFILE_ORDER = { "power-saver", "balanced", "performance" }
+local PROFILE_OSD = {
+  ["power-saver"] = { glyph = "leaf", key = "panel.power_saver" },
+  balanced = { glyph = "scale", key = "panel.balanced" },
+  performance = { glyph = "rocket", key = "panel.performance" },
+}
+
+local KNOWN_HWMON = { dell_smm = true, gpdfan = true }
+local MAX_HWMON_CHANNELS = 8
+local MIN_LEARNABLE_LIMIT = 50
+local TDP_DEFAULT_MIN_WATTS = 5
+local TDP_DEFAULT_MAX_WATTS = 28
+local PERIPHERAL_BG_INTERVAL_MS = 120000
+local ICON_CACHE_PREFIX = "battery-m3e-v8-"
 
 local function trim(s)
   return noctalia.string.trim(s or "")
@@ -19,50 +111,83 @@ local function sanitize(s)
   return tostring(s):gsub("[^%w]", "")
 end
 
+local function shellQuote(s)
+  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
+local function parseNumber(s)
+  local raw = trim(s)
+  local n = tonumber(raw:match("^%a%s+(.+)$") or raw)
+  return n ~= nil and math.round(n) or nil
+end
+
+local function parseProfile(output)
+  local text = trim(output)
+  return text:match('^s "([^"]*)"$') or text
+end
+
+local function readFilesAsync(paths, cb)
+  local remaining = #paths
+  local results = {}
+  if remaining == 0 then
+    cb(results)
+    return
+  end
+  for i, path in ipairs(paths) do
+    readFileAsync(path, function(contents, _err)
+      results[i] = contents
+      remaining -= 1
+      if remaining == 0 then
+        cb(results)
+      end
+    end)
+  end
+end
+
+local function parseCpuOnline(raw)
+  if type(raw) ~= "string" or raw == "" then
+    return nil
+  end
+  local count = 0
+  for part in trim(raw):gmatch("[^,]+") do
+    local a, b = part:match("^(%d+)%-(%d+)$")
+    if a and b then
+      count += math.max(0, tonumber(b) - tonumber(a) + 1)
+    elseif part:match("^%d+$") then
+      count += 1
+    end
+  end
+  return count > 0 and count or nil
+end
+
+-- ── Runtime state ────────────────────────────────────────────────────────────
+
 local lastKey = ""
-
--- nil until the first status read, so a charger already connected when the
--- service (re)starts doesn't trigger the sound — only an actual plug-in
--- edge does.
 local lastCharging = nil
-
--- Last successfully read power profile. A failed or empty `powerprofilesctl`
--- read is "unknown", not "off": several poll()s fire at once when the shell
--- restarts (the initial poll plus every stream's first line), and treating a
--- dropped read as false made the icon flip its Battery Saver glyph off again
--- moments after correctly showing it -- observed on gk4 as 69ds and 69dn
--- rendered nine seconds apart while the profile never changed.
 local lastPowerSaver = false
 local lastProfile = nil
+local learnedLimit = nil
+local lastLoggedLimit = nil
 local soundReady = { charging = false, unplug = false }
+local renderedPaths = {}
 
-local DETAILS = "battery_icon.details"
-local COMMAND = "battery_icon.command"
-local FAN_STATE = "battery_icon.fan"
-local TDP_STATE = "battery_icon.tdp"
-local POWER_PROFILES = {
-  ["power-saver"] = true,
-  balanced = true,
-  performance = true,
-}
+local panelOpen = false
+local suspended = false
+local pollInFlight = false
+local pollQueued = false
+local pollGen = 0
+local lastPeripheralReadMs = 0
+local cachedDevices = {}
 
 local fanBackend = "none"
 local fanDir = nil
 local fanChannels = {}
-local readingFan = false
-local fanSnapshot = {
-  available = false,
-  backend = "none",
-  mode = "auto",
-  percent = 0,
-  rpm = 0,
-  cpuCount = 1,
-  temp = 0,
-  loadAvg = { one = 0, five = 0, fifteen = 0 },
-}
+local fanCurrentPwm = nil
+local fanDetected = false
 
-local TDP_DEFAULT_MIN_WATTS = 5
-local TDP_DEFAULT_MAX_WATTS = 28
+local tdpReading = false
+local tdpReadDone = false
+local tdpRefreshDueAt = nil
 
 local function tdpRange()
   local minimum = math.clamp(math.floor(tonumber(noctalia.getConfig("tdp_min_watts")) or TDP_DEFAULT_MIN_WATTS), 1, 1000)
@@ -73,106 +198,24 @@ local function tdpRange()
   return minimum, maximum
 end
 
-local tdpMinWatts, tdpMaxWatts = tdpRange()
-local tdpSnapshot = {
-  available = noctalia.getConfig("show_tdp_controls") == true,
-  watts = tdpMaxWatts,
-  minWatts = tdpMinWatts,
-  maxWatts = tdpMaxWatts,
-}
-local tdpReading = false
-local tdpReadDone = false
-local tdpRefreshPending = false
+local initMinWatts, initMaxWatts = tdpRange()
 
--- "Is external power connected?", most portable source first.
---
--- upower's daemon-level OnBattery property is the canonical answer: it
--- aggregates *every* line-power supply the kernel exposes, so it covers
--- USB-C PD sources and docks as well as a classic barrel jack, on any
--- distro, without us knowing any device names. Prints "b false" when
--- plugged in, "b true" on battery.
---
--- If upower isn't running (busctl exits non-zero) fall back to scanning
--- sysfs for line-power supplies ourselves, selecting them by `type` since
--- the device name isn't portable (AC, ACAD, AC0, ADP1, ...). That prints
--- one 0/1 line per Mains supply, or nothing when the machine exposes none.
-local AC_ONLINE_CMD = "@busctl@ --system get-property org.freedesktop.UPower "
-  .. "/org/freedesktop/UPower org.freedesktop.UPower OnBattery 2>/dev/null || "
-  .. "grep -lx Mains /sys/class/power_supply/*/type 2>/dev/null | sed 's|/type$|/online|' | xargs -r cat 2>/dev/null"
-
--- The charge level, from upower for the same reasons and — more importantly
--- — from the *same place* as the plug state above. The two sources disagree:
--- upower derives Percentage from energy rather than reading the kernel's
--- capacity, and on this laptop reports 97 where sysfs says 98. So which one
--- wins has to be settled once for the whole widget instead of per read, or
--- the number visibly flickers depending on which path updated it last.
--- Pairing them means upower answers both questions when it's running and
--- sysfs answers both when it isn't; they are never mixed.
---
--- The same call also reports the battery's charge limit, so the two reads
--- cost one process instead of two. Exactly two lines come back: the level
--- ("d 97" from upower's typed double, or a bare "97" from the kernel), then
--- the limit ("u 80", a bare "90", or empty when there is none).
---
--- The limit is only meaningful when the firmware is actually enforcing it.
--- ge2 advertises ChargeEndThreshold=80 while ChargeThresholdEnabled=false
--- and happily charges to 98, so reading the threshold without checking the
--- enabled flag would cap the scale at a limit that isn't in effect. Only
--- when upower is absent entirely do we fall back to the kernel's own knob.
-local function batteryCommand(device)
-  local dev = "/org/freedesktop/UPower/devices/battery_" .. device
-  local prop = "@busctl@ --system get-property org.freedesktop.UPower " .. dev .. " org.freedesktop.UPower.Device "
-  return "p=$("
-    .. prop
-    .. "Percentage 2>/dev/null || cat /sys/class/power_supply/"
-    .. device
-    .. "/capacity 2>/dev/null); "
-    .. "e=$("
-    .. prop
-    .. "ChargeThresholdEnabled 2>/dev/null); "
-    .. 'if [ "$e" = "b true" ]; then l=$('
-    .. prop
-    .. "ChargeEndThreshold 2>/dev/null); "
-    .. 'elif [ -z "$e" ]; then l=$(cat /sys/class/power_supply/'
-    .. device
-    .. '/charge_control_end_threshold 2>/dev/null); else l=""; fi; '
-    .. [[printf '%s\n%s\n' "$p" "$l"]]
-end
-
--- Strips busctl's leading type tag ("d 97", "u 80") when present, so the
--- same parser handles a typed D-Bus reply and a bare sysfs number.
-local function parseNumber(s)
-  local raw = trim(s)
-  local n = tonumber(raw:match("^%a%s+(.+)$") or raw)
-  return n ~= nil and math.round(n) or nil
-end
-
--- Main-pack health and charge thresholds are exposed by the kernel when the
--- firmware supports them. Other UPower devices (mouse, headset, keyboard,
--- phone, ...) are collected alongside it for the power panel; the bar icon
--- continues to be driven only by the configured main battery.
-local function detailsCommand(device)
-  local root = "/sys/class/power_supply/" .. device
-  local mainPath = "/org/freedesktop/UPower/devices/battery_" .. device
-  return "full=$(cat " .. root .. "/energy_full 2>/dev/null || cat " .. root
-    .. "/charge_full 2>/dev/null); design=$(cat " .. root
-    .. "/energy_full_design 2>/dev/null || cat " .. root
-    .. "/charge_full_design 2>/dev/null); start=$(cat " .. root
-    .. "/charge_control_start_threshold 2>/dev/null); finish=$(cat " .. root
-    .. "/charge_control_end_threshold 2>/dev/null); rate=$(cat " .. root
-    .. "/power_now 2>/dev/null); if [ -z \"$rate\" ]; then current=$(cat " .. root
-    .. "/current_now 2>/dev/null); voltage=$(cat " .. root
-    .. "/voltage_now 2>/dev/null); [ -n \"$current\" ] && [ -n \"$voltage\" ] && rate=$((current * voltage / 1000000)); fi; tofull=$(@busctl@ --system get-property org.freedesktop.UPower "
-    .. mainPath
-    .. " org.freedesktop.UPower.Device TimeToFull 2>/dev/null); toempty=$(@busctl@ --system get-property org.freedesktop.UPower "
-    .. mainPath
-    .. " org.freedesktop.UPower.Device TimeToEmpty 2>/dev/null); printf 'BATTERY\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$full\" \"$design\" \"$start\" \"$finish\" \"$rate\" \"$tofull\" \"$toempty\"; "
-    .. "@upower@ -e 2>/dev/null | while IFS= read -r d; do [ \"$d\" = "
-    .. "'" .. mainPath .. "' ] && continue; [ \"$d\" = '/org/freedesktop/UPower/devices/DisplayDevice' ] && continue; info=$(@upower@ -i \"$d\" 2>/dev/null); percent=$(printf '%s\\n' \"$info\" | @sed@ -n 's/^[[:space:]]*percentage:[[:space:]]*\\([0-9][0-9]*\\)%.*/\\1/p'); [ -z \"$percent\" ] && continue; label=$(printf '%s\\n' \"$info\" | @sed@ -n 's/^[[:space:]]*model:[[:space:]]*//p'); [ -z \"$label\" ] && label=${d##*/}; kind=$(printf '%s\\n' \"$info\" | @sed@ -n 's/^[[:space:]]*\\(mouse\\|keyboard\\|phone\\|tablet\\|touchpad\\|headset\\|headphones\\)$/\\1/p'); state=$(printf '%s\\n' \"$info\" | @sed@ -n 's/^[[:space:]]*state:[[:space:]]*//p'); serial=$(printf '%s\\n' \"$info\" | @sed@ -n 's/^[[:space:]]*serial:[[:space:]]*//p'); printf 'DEVICE\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$label\" \"$percent\" \"$kind\" \"$state\" \"$serial\"; done"
-end
-
-local function parseDetails(output)
-  local details = {
+local state = {
+  icon = {
+    path = nil,
+    percent = 0,
+    charging = false,
+    powerSaver = false,
+  },
+  details = {
+    percent = 0,
+    charging = false,
+    plugged = false,
+    status = "",
+    powerProfile = "",
+    chargeLimit = 100,
+    thresholdGuessed = false,
+    caffeineEnabled = false,
     health = nil,
     thresholdStart = nil,
     thresholdEnd = nil,
@@ -180,280 +223,104 @@ local function parseDetails(output)
     timeToFull = nil,
     timeToEmpty = nil,
     devices = {},
-  }
-  local seenSerials = {}
-  for line in (output or ""):gmatch("[^\n]+") do
-    local full, design, start, finish, rate, toFull, toEmpty =
-      line:match("^BATTERY\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)$")
-    if full then
-      local fullValue = tonumber(full)
-      local designValue = tonumber(design)
-      if fullValue and designValue and designValue > 0 then
-        details.health = math.clamp(math.round(fullValue * 100 / designValue), 0, 100)
-      end
-      details.thresholdStart = tonumber(start)
-      details.thresholdEnd = tonumber(finish)
-      local rateMicrowatts = tonumber(rate)
-      if rateMicrowatts then
-        details.rateWatts = rateMicrowatts / 1000000
-      end
-      details.timeToFull = parseNumber(toFull)
-      details.timeToEmpty = parseNumber(toEmpty)
-    else
-      local label, percent, kind, state, serial = line:match("^DEVICE\t(.-)\t(%d+)\t(.-)\t(.-)\t(.-)$")
-      if label and percent and (serial == "" or not seenSerials[serial]) then
-        if serial ~= "" then
-          seenSerials[serial] = true
-        end
-        table.insert(details.devices, { label = label, percent = tonumber(percent), kind = kind, state = state })
-      end
-    end
-  end
-  return details
-end
+  },
+  system = {
+    temp = nil,
+    loadAvg = nil,
+    cpuCount = 1,
+  },
+  fan = {
+    available = false,
+    backend = "none",
+    mode = "auto",
+    percent = 0,
+    rpm = 0,
+  },
+  tdp = {
+    available = false,
+    watts = initMaxWatts,
+    minWatts = initMinWatts,
+    maxWatts = initMaxWatts,
+  },
+}
 
-local function publishDetails(percent, charging, status, profile, limit, thresholdGuessed, caffeineEnabled, output)
-  local details = parseDetails(output)
-  noctalia.state.set(DETAILS, {
-    percent = percent,
-    charging = status == "Charging",
-    plugged = charging,
-    status = status,
-    powerProfile = POWER_PROFILES[profile] and profile or "",
-    chargeLimit = limit,
-    thresholdGuessed = thresholdGuessed,
-    caffeineEnabled = caffeineEnabled,
-    health = details.health,
-    thresholdStart = details.thresholdStart,
-    thresholdEnd = details.thresholdEnd,
-    rateWatts = details.rateWatts,
-    timeToFull = details.timeToFull,
-    timeToEmpty = details.timeToEmpty,
-    devices = details.devices,
-  })
-  return details
-end
-
--- Same "low" the panel already flags per-device rows with (isLow in
--- panel.luau) and the header uses for the main pack -- reusing low_threshold
--- here keeps "low" meaning one thing across the whole plugin instead of
--- introducing a second, differently-tuned notion of it.
-local function hasLowPeripheral(cfg, devices)
-  if noctalia.getConfig("show_peripheral_low_badge") == false then
-    return false -- explicit opt-out; default (nil/true) leaves the badge on
-  end
-  for _, device in ipairs(devices or {}) do
-    if (device.percent or 0) <= cfg.lowThreshold then
-      return true
-    end
-  end
-  return false
-end
-
-local CAFFEINE_FALLBACK_UNIT = "noctalia-battery-caffeine"
-
--- Noctalia 5.0.1 exposes the caffeine CLI commands but its running daemon
--- does not implement them yet. Prefer that native API when it accepts the
--- command, and otherwise hold the equivalent logind idle inhibitor in a
--- transient user service. The fallback is deliberately named and collected
--- so it goes away with the user session and remains easy to identify.
-local function caffeineStatusCommand()
-  return "@systemctl@ --user is-active --quiet "
-    .. CAFFEINE_FALLBACK_UNIT
-    .. " && echo fallback || @systemd_inhibit@ --list 2>/dev/null | @sed@ -n '/^[[:space:]]*noctalia[[:space:]].*[[:space:]]Caffeine[[:space:]]/p'"
-end
-
-local function readCaffeine(callback)
-  noctalia.runAsync(caffeineStatusCommand(), function(result)
-    callback(trim(result.stdout) ~= "")
-  end, 5000)
-end
-
-local function publishFan()
-  noctalia.state.set(FAN_STATE, {
-    available = fanSnapshot.available,
-    backend = fanSnapshot.backend,
-    mode = fanSnapshot.mode,
-    percent = fanSnapshot.percent,
-    rpm = fanSnapshot.rpm,
-    cpuCount = fanSnapshot.cpuCount,
-    temp = fanSnapshot.temp,
-    loadAvg = fanSnapshot.loadAvg,
+local function publishState()
+  noctalia.state.set(STATE_KEY, {
+    icon = {
+      path = state.icon.path,
+      percent = state.icon.percent,
+      charging = state.icon.charging,
+      powerSaver = state.icon.powerSaver,
+    },
+    details = {
+      percent = state.details.percent,
+      charging = state.details.charging,
+      plugged = state.details.plugged,
+      status = state.details.status,
+      powerProfile = state.details.powerProfile,
+      chargeLimit = state.details.chargeLimit,
+      thresholdGuessed = state.details.thresholdGuessed,
+      caffeineEnabled = state.details.caffeineEnabled,
+      health = state.details.health,
+      thresholdStart = state.details.thresholdStart,
+      thresholdEnd = state.details.thresholdEnd,
+      rateWatts = state.details.rateWatts,
+      timeToFull = state.details.timeToFull,
+      timeToEmpty = state.details.timeToEmpty,
+      devices = state.details.devices,
+    },
+    system = {
+      temp = state.system.temp,
+      loadAvg = state.system.loadAvg,
+      cpuCount = state.system.cpuCount,
+    },
+    fan = {
+      available = state.fan.available,
+      backend = state.fan.backend,
+      mode = state.fan.mode,
+      percent = state.fan.percent,
+      rpm = state.fan.rpm,
+    },
+    tdp = {
+      available = state.tdp.available,
+      watts = state.tdp.watts,
+      minWatts = state.tdp.minWatts,
+      maxWatts = state.tdp.maxWatts,
+    },
   })
 end
 
-local function fanReadCommand()
-  return [[
-if [ -r /proc/acpi/ibm/fan ]; then
-  echo BACKEND:thinkpad
-  cat /proc/acpi/ibm/fan 2>/dev/null
-else
-  for d in /sys/class/hwmon/hwmon*; do
-    name=$(cat "$d/name" 2>/dev/null)
-    case "$name" in
-      dell_smm|gpdfan)
-        echo BACKEND:hwmon
-        echo HWMONDIR:$d
-        channel=1
-        while [ "$channel" -le 8 ]; do
-          if [ -e "$d/pwm$channel" ]; then
-            echo CHAN:$channel
-            echo PWM$channel:$(cat "$d/pwm$channel" 2>/dev/null)
-            echo ENABLE$channel:$(cat "$d/pwm${channel}_enable" 2>/dev/null)
-            echo RPM$channel:$(cat "$d/fan${channel}_input" 2>/dev/null)
-          fi
-          channel=$((channel + 1))
-        done
-        break
-        ;;
-    esac
-  done
-fi
-echo BACKEND_END
-echo CPUCOUNT:$(@nproc@)
-printf 'TEMP:%s\n' "$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)"
-read -r one five fifteen _ < /proc/loadavg 2>/dev/null
-printf 'LOAD:%s %s %s\n' "$one" "$five" "$fifteen"
-]]
-end
-
-local function readFan()
-  -- Fan data only feeds the panel's fan controls: skip the probe script
-  -- entirely when they are switched off.
-  if noctalia.getConfig("show_fan_controls") == false or readingFan then
-    return
+-- Read logical CPU count once via sysfs (zero subprocesses).
+readFileAsync(SYSFS_ROOT .. "/sys/devices/system/cpu/online", function(raw, _err)
+  local count = parseCpuOnline(raw)
+  if count then
+    state.system.cpuCount = count
   end
-  readingFan = true
-  noctalia.runAsync(fanReadCommand(), function(result)
-    readingFan = false
-    local out = result.stdout or ""
-    local body = out
+end)
 
-    fanBackend = body:match("BACKEND:(%a+)") or "none"
-    fanDir = body:match("HWMONDIR:(%S+)")
-    fanChannels = {}
-    fanSnapshot = {
-      available = false,
-      backend = fanBackend,
-      mode = "auto",
-      percent = 0,
-      rpm = 0,
-      cpuCount = tonumber(out:match("CPUCOUNT:(%d+)")) or fanSnapshot.cpuCount or 1,
-      temp = fanSnapshot.temp or 0,
-      loadAvg = fanSnapshot.loadAvg or { one = 0, five = 0, fifteen = 0 },
-    }
-
-    if fanBackend == "thinkpad" then
-      local speed = tonumber(body:match("speed:%s*(%d+)"))
-      local level = trim(body:match("level:%s*(%S+)") or "auto"):lower()
-      fanSnapshot.available = speed ~= nil
-      fanSnapshot.rpm = speed or 0
-      if level == "disengaged" then
-        fanSnapshot.mode, fanSnapshot.percent = "full", 100
-      elseif level == "auto" then
-        fanSnapshot.mode, fanSnapshot.percent = "auto", 0
-      else
-        local numeric = tonumber(level)
-        fanSnapshot.mode = "manual"
-        fanSnapshot.percent = numeric and math.floor(numeric * 100 / 7 + 0.5) or 50
+-- Prune stale cached icon PNGs from older schema versions on startup.
+do
+  local dataDir = noctalia.pluginDataDir()
+  if dataDir and dataDir ~= "" then
+    runAsync({
+      FIND_BIN,
+      dataDir,
+      "-maxdepth",
+      "1",
+      "-type",
+      "f",
+      "-name",
+      "battery-m3e-*.png",
+      "-not",
+      "-name",
+      ICON_CACHE_PREFIX .. "*",
+      "-delete",
+    }, function(result)
+      if result.exitCode ~= 0 and trim(result.stderr) ~= "" then
+        noctalia.log("battery-icon: cache prune failed: " .. trim(result.stderr))
       end
-    elseif fanBackend == "hwmon" and fanDir then
-      local maxRpm = 0
-      local firstPwm, firstEnable = nil, nil
-      for rawChannel in body:gmatch("CHAN:(%d+)") do
-        local channel = tonumber(rawChannel)
-        local pwm = tonumber(body:match("PWM" .. rawChannel .. ":(%d+)"))
-        local enable = tonumber(body:match("ENABLE" .. rawChannel .. ":(%d+)"))
-        local rpm = tonumber(body:match("RPM" .. rawChannel .. ":(%d+)")) or 0
-        table.insert(fanChannels, channel)
-        if #fanChannels == 1 then
-          firstPwm, firstEnable = pwm, enable
-        end
-        maxRpm = math.max(maxRpm, rpm)
-      end
-      fanSnapshot.available = #fanChannels > 0
-      fanSnapshot.rpm = maxRpm
-      if firstEnable == 2 then
-        fanSnapshot.mode, fanSnapshot.percent = "auto", 0
-      elseif firstEnable == 1 and firstPwm == 255 then
-        fanSnapshot.mode, fanSnapshot.percent = "full", 100
-      elseif firstEnable == 1 then
-        fanSnapshot.mode = "manual"
-        fanSnapshot.percent = firstPwm and math.floor(firstPwm * 100 / 255 + 0.5) or 50
-      end
-    end
-
-    local rawTemp = tonumber(out:match("TEMP:(%d+)"))
-    if rawTemp then
-      fanSnapshot.temp = math.floor(rawTemp / 1000 + 0.5)
-    end
-    local one, five, fifteen = out:match("LOAD:(%S+)%s+(%S+)%s+(%S+)")
-    if one then
-      fanSnapshot.loadAvg = {
-        one = tonumber(one) or 0,
-        five = tonumber(five) or 0,
-        fifteen = tonumber(fifteen) or 0,
-      }
-    end
-    publishFan()
-  end, 5000)
-end
-
-local function fanWriteCommand(mode, percent)
-  if fanBackend == "thinkpad" then
-    local level = "auto"
-    if mode == "full" then
-      level = "disengaged"
-    elseif mode == "manual" then
-      local normalized = math.clamp(math.floor(tonumber(percent) or 50), 0, 100)
-      level = tostring(math.clamp(math.floor(normalized * 7 / 100 + 0.5), 0, 7))
-    end
-    return "echo level " .. level .. " > /proc/acpi/ibm/fan"
+    end, 5000)
   end
-  if fanBackend ~= "hwmon" or not fanDir or #fanChannels == 0 then
-    return nil
-  end
-  local enable = mode == "auto" and 2 or 1
-  local pwm = mode == "full" and 255 or math.clamp(math.floor((tonumber(percent) or 50) * 255 / 100 + 0.5), 0, 255)
-  local commands = {}
-  for _, channel in fanChannels do
-    table.insert(commands, "echo " .. enable .. " > " .. fanDir .. "/pwm" .. channel .. "_enable")
-    if mode ~= "auto" then
-      table.insert(commands, "echo " .. pwm .. " > " .. fanDir .. "/pwm" .. channel)
-    end
-  end
-  return table.concat(commands, "; ")
-end
-
--- Highest level observed while external power was connected and the firmware
--- had stopped charging anyway. That is the charge limit making itself
--- visible through behaviour, which is the only way to see it on hardware
--- that exposes no knob at all: gk4 (a GPD G1628-04) caps at 80% purely in
--- BIOS, with no charge_control_* in sysfs, no vendor module, and nothing
--- from upower. Deliberately not persisted -- a stale learned cap would
--- silently distort the tiers long after the BIOS setting changed, and this
--- re-learns within one poll of being plugged in.
-local MIN_LEARNABLE_LIMIT = 50
-local learnedLimit = nil
-local lastLoggedLimit = nil
-
--- Explicit setting wins, then a limit the firmware actually reports, then
--- what we have watched it do. 100 means "charges to full".
-local function effectiveLimit(cfg, reported)
-  local limit = 100
-  local source = "unlimited"
-  if cfg.fullAt > 0 then
-    limit, source = cfg.fullAt, "configured"
-  elseif reported ~= nil and reported > 0 and reported < 100 then
-    limit, source = reported, "reported"
-  elseif learnedLimit ~= nil and learnedLimit < 100 then
-    limit, source = learnedLimit, "learned"
-  end
-  if limit ~= lastLoggedLimit then
-    lastLoggedLimit = limit
-    noctalia.log("battery-icon: charge limit " .. tostring(limit) .. "% (" .. source .. ")")
-  end
-  return limit, source
 end
 
 for _, name in ipairs({ "charging", "unplug" }) do
@@ -465,51 +332,8 @@ for _, name in ipairs({ "charging", "unplug" }) do
   end)
 end
 
--- Noctalia's own "color" settings (e.g. bar.color, widget capsule_fill)
--- accept either a hex value or a palette role name like "on_primary" —
--- see docs/user/bar/index.mdx. Its generic color-setting editor offers the
--- same role-name picker here, but a role name means nothing to
--- ImageMagick's -fill, which only understands actual colors. Resolve a
--- role name against the active custom palette file ourselves before it
--- reaches magick.
-local paletteCache = { key = nil, colors = nil }
+-- ── Settings & color resolution ──────────────────────────────────────────────
 
-local function roleToPaletteKey(role)
-  -- "on_primary" -> "mOnPrimary", matching the palette JSON's Material-ish
-  -- key casing (see ~/.config/noctalia/palettes/<name>.json).
-  local out = "m"
-  for word in role:gmatch("[^_]+") do
-    out = out .. word:sub(1, 1):upper() .. word:sub(2)
-  end
-  return out
-end
-
-local function resolveRoleColor(role)
-  if noctalia.getSetting("theme.source") ~= "custom" then
-    return nil -- built-in palettes aren't user files we can read directly
-  end
-  local paletteName = noctalia.getSetting("theme.custom_palette")
-  if paletteName == nil or paletteName == "" then
-    return nil
-  end
-  local mode = noctalia.isDarkMode() and "dark" or "light"
-  local cacheKey = paletteName .. ":" .. mode
-
-  if paletteCache.key ~= cacheKey then
-    local raw = noctalia.readFile(noctalia.expandPath("~/.config/noctalia/palettes/" .. paletteName .. ".json"))
-    local decoded = raw ~= nil and noctalia.json.decode(raw) or nil
-    paletteCache = { key = cacheKey, colors = decoded ~= nil and decoded[mode] or nil }
-  end
-
-  if paletteCache.colors == nil then
-    return nil
-  end
-  return paletteCache.colors[roleToPaletteKey(role)]
-end
-
--- `value` is either a hex color or a Noctalia palette role name; `fallback`
--- is the fixed hex used when it's a role name that can't be resolved
--- (built-in palette, unknown role, missing palette file, ...).
 local function resolveColor(value, fallback)
   if type(value) ~= "string" or value == "" then
     return fallback
@@ -517,13 +341,15 @@ local function resolveColor(value, fallback)
   if value:match("^#%x+$") then
     return value
   end
-  return resolveRoleColor(value) or fallback
+  return noctalia.getColor(value) or fallback
 end
 
 local function settings()
+  local rawDevice = trim(noctalia.getConfig("battery_device") or "BAT0")
+  rawDevice = rawDevice:gsub("/+$", ""):match("[^/]+$") or "BAT0"
   return {
-    device = noctalia.getConfig("battery_device") or "BAT0",
-    pollMs = (tonumber(noctalia.getConfig("poll_interval")) or 15) * 1000,
+    device = rawDevice,
+    pollMs = math.clamp(math.floor(tonumber(noctalia.getConfig("poll_interval")) or 60), 5, 300) * 1000,
     lowThreshold = tonumber(noctalia.getConfig("low_threshold")) or 20,
     mediumThreshold = tonumber(noctalia.getConfig("medium_threshold")) or 50,
     chargeLimitAsFull = noctalia.getConfig("charge_limit_as_full") == true,
@@ -547,21 +373,10 @@ local function normalizedPercent(cfg, percent)
   return percent
 end
 
--- The body colour encodes exactly one fact: how full the battery is (plus
--- the charging state, which can't hide anything since it only applies while
--- powered). It used to also carry the Power Saver profile, which meant a
--- machine left in power-saver -- gk4 lives there -- painted the same orange
--- at 78% and at 8%, so the low-battery colour could never appear. Two
--- independent facts do not fit in one channel; the profile is simply not
--- shown any more.
 local function tierColor(cfg, percent, charging)
   if charging then
     return cfg.chargingColor
   end
-  -- A firmware charge limit means the battery can never reach 100%, so raw
-  -- thresholds permanently understate how full it is. Only apply that
-  -- normalization when the user explicitly opts into charge-limit-aware
-  -- display behavior.
   local level = cfg.chargeLimitAsFull and normalizedPercent(cfg, percent) or percent
   if level <= cfg.lowThreshold then
     return cfg.lowColor
@@ -572,74 +387,145 @@ local function tierColor(cfg, percent, charging)
   return cfg.highColor
 end
 
--- Geometry follows the linked Android Material 3 Expressive reference.
--- The body is deliberately much shorter than the full canvas: unplugged
--- batteries get a small terminal on the right, while charging replaces it
--- with the larger external bolt. BODY_PATH also gives the left end slightly
--- rounder corners than the right, as in Android's 24x14 source geometry.
+local function effectiveLimit(cfg, reported)
+  local limit = 100
+  local source = "unlimited"
+  if cfg.fullAt > 0 then
+    limit, source = cfg.fullAt, "configured"
+  elseif reported ~= nil and reported > 0 and reported < 100 then
+    limit, source = reported, "reported"
+  elseif learnedLimit ~= nil and learnedLimit < 100 then
+    limit, source = learnedLimit, "learned"
+  end
+  if limit ~= lastLoggedLimit then
+    lastLoggedLimit = limit
+    noctalia.log("battery-icon: charge limit " .. tostring(limit) .. "% (" .. source .. ")")
+  end
+  return limit, source
+end
+
+local function hasLowPeripheral(cfg, devices)
+  if noctalia.getConfig("show_peripheral_low_badge") == false then
+    return false
+  end
+  for _, device in ipairs(devices or {}) do
+    if (device.percent or 0) <= cfg.lowThreshold then
+      return true
+    end
+  end
+  return false
+end
+
+-- ── Bitmap icon generation (argv-only ImageMagick) ───────────────────────────
+
 local BODY_PATH = "M4,21 C4,12.716 8.925,6 15,6 H81 C85.971,6 90,11.373 90,18 V46 C90,52.627 85.971,58 81,58 H15 C8.925,58 4,51.284 4,43 Z"
 local TERMINAL = "94,21 101,43 3,3"
-
--- Adapted from AOSP's Apache-2.0 battery_unified_attr_charging vector,
--- scaled and moved just past the battery body.
--- Keeping it external means the number stays centered and legible instead
--- of being squeezed to one side at the bar's 18 px display height.
 local BOLT_POLYGON = "96,56 99,39 86,39 109,8 114,8 111,27 126,27 101,56"
 local BOLT_STROKE_WIDTH = 3.5
-
--- Battery Saver, drawn the way Android does it: a "+" occupying the same
--- slot past the body that the terminal and the bolt use. Keeping it out of
--- the body is the whole point -- the body colour stays free to encode the
--- charge level, so a low battery still turns red while saver is on. It
--- yields to the bolt when charging, since that state is the more urgent of
--- the two and the slot only fits one glyph.
--- Positioned to sit slightly *over* the body's right edge, as in Android's
--- own battery-saver icon, rather than clear of it. PLUS_GAP_ARMS is the same
--- glyph grown by 4px on every side, used to punch a transparent gap through
--- the body so the two shapes stay legible where they overlap.
 local PLUS_ARMS = { "82,28 112,37", "93,17 102,47" }
 local PLUS_GAP_ARMS = { "78,24 116,41", "89,13 106,51" }
-
--- Plug/unplug and low-battery pulses: the bar has no frame-tick API
--- (setUpdateInterval is the only clock a widget/service gets), so
--- "animation" here means briefly driving that interval fast and rendering a
--- sequence of alternating-color frames before settling on the real icon,
--- instead of a single flat cut. Two earlier attempts (a single
--- 0.85-toward-white blend, then a 5-frame 0.95-peak double-flash, both at a
--- fixed cadence) were invisible or read as a slow color fade rather than a
--- flash: on the neutral Material 3 tiers (#9AA0A6 medium/high, #F1F3F4
--- empty) a *blend toward white* barely moves the color at all, and an even
--- on/off split reads as blinking, not flashing. A real flash has a sharp
--- rise and a longer fall, so each frame now carries its own hold time
--- (short for the flash color, longer for the real one) instead of sharing
--- one fixed interval.
-local ANIM_SETTLE_MS = 150 -- fallback hold for the final real-color frame
-local pendingAnim = nil -- { cfg, percent, charging, powerSaver, dataDir, frames, index }
-
--- A dot past the body's top-right corner, clear of the terminal nub (which
--- sits lower, mid-height) and only lightly clipping the charging bolt's
--- very tip in the rare charging+low-peripheral case -- an acceptable
--- trade-off for keeping the badge in the corner users actually expect it.
--- Radius 11, not the visually-tiny 7 first tried: at icon_height's default
--- 18px the 128x64 canvas is downscaled by ~0.28x, so this is the smallest
--- radius that still reads as a dot instead of a speck -- sized to match
--- Noctalia's own notification-bell badge at that same default height.
 local PERIPHERAL_BADGE_DRAW = "circle 113,13 113,2"
 
-local function regenerate(cfg, percent, charging, powerSaver, dataDir, bgOverride, fillOverride, boltColorOverride, lowPeripheral)
+local ANIM_SETTLE_MS = 150
+local pendingAnim = nil
+
+local function buildMagickArgv(cfg, bg, fg, fillPercent, boltColor, label, charging, powerSaver, lowPeripheral, outPath)
+  local fillX = 4 + math.floor(86 * math.clamp(fillPercent, 0, 100) / 100)
+  local argv = {
+    MAGICK_BIN,
+    "-size", "128x64", "xc:none",
+    "-fill", cfg.emptyColor,
+    "-draw", 'path "' .. BODY_PATH .. '"',
+    "(",
+    "-size", "128x64", "xc:none",
+    "-fill", bg,
+    "-draw", "rectangle 4,6 " .. tostring(fillX) .. ",58",
+    "(",
+    "-size", "128x64", "xc:none",
+    "-fill", "white",
+    "-draw", 'path "' .. BODY_PATH .. '"',
+    ")",
+    "-compose", "DstIn", "-composite",
+    ")",
+    "-compose", "Over", "-composite",
+  }
+
+  if charging then
+    table.insert(argv, "-fill")
+    table.insert(argv, boltColor)
+    table.insert(argv, "-stroke")
+    table.insert(argv, fg)
+    table.insert(argv, "-strokewidth")
+    table.insert(argv, tostring(BOLT_STROKE_WIDTH))
+    table.insert(argv, "-draw")
+    table.insert(argv, "polygon " .. BOLT_POLYGON)
+  elseif powerSaver then
+    table.insert(argv, "(")
+    table.insert(argv, "-size")
+    table.insert(argv, "128x64")
+    table.insert(argv, "xc:none")
+    table.insert(argv, "-fill")
+    table.insert(argv, "white")
+    for _, arm in ipairs(PLUS_GAP_ARMS) do
+      table.insert(argv, "-draw")
+      table.insert(argv, "rectangle " .. arm)
+    end
+    table.insert(argv, ")")
+    table.insert(argv, "-compose")
+    table.insert(argv, "DstOut")
+    table.insert(argv, "-composite")
+    table.insert(argv, "-compose")
+    table.insert(argv, "Over")
+    table.insert(argv, "-fill")
+    table.insert(argv, cfg.powerSaverPlusColor)
+    for _, arm in ipairs(PLUS_ARMS) do
+      table.insert(argv, "-draw")
+      table.insert(argv, "rectangle " .. arm)
+    end
+  else
+    table.insert(argv, "-fill")
+    table.insert(argv, cfg.emptyColor)
+    table.insert(argv, "-draw")
+    table.insert(argv, "roundrectangle " .. TERMINAL)
+  end
+
+  table.insert(argv, "-gravity")
+  table.insert(argv, "center")
+  table.insert(argv, "-fill")
+  table.insert(argv, fg)
+  table.insert(argv, "-stroke")
+  table.insert(argv, "none")
+  table.insert(argv, "-font")
+  table.insert(argv, FONT_PATH)
+  table.insert(argv, "-pointsize")
+  table.insert(argv, "48")
+  table.insert(argv, "-annotate")
+  table.insert(argv, "-17+2")
+  table.insert(argv, label)
+
+  if lowPeripheral then
+    table.insert(argv, "-fill")
+    table.insert(argv, cfg.lowColor)
+    table.insert(argv, "-stroke")
+    table.insert(argv, "none")
+    table.insert(argv, "-draw")
+    table.insert(argv, PERIPHERAL_BADGE_DRAW)
+  end
+
+  table.insert(argv, outPath)
+  return argv
+end
+
+local function regenerate(cfg, percent, charging, powerSaver, dataDir, bgOverride, fillOverride, boltColorOverride, lowPeripheral, onSettled)
   local bg = bgOverride or tierColor(cfg, percent, charging)
   local fg = cfg.textColor
   local labelPercent = cfg.scalePercentageToChargeLimit and normalizedPercent(cfg, percent) or percent
   local label = tostring(math.floor(labelPercent + 0.5))
-  -- fillOverride/boltColorOverride let an animation frame draw a *different*
-  -- level fill or bolt tint than the real, current state (the classic
-  -- charging sweep below fills toward the real percent repeatedly and
-  -- flashes the bolt yellow independently of it), without touching the
-  -- number label, which always shows the real percent.
   local fillPercent = fillOverride or (cfg.chargeLimitAsFull and normalizedPercent(cfg, percent) or percent)
   local boltColor = boltColorOverride or cfg.chargingBoltColor
   local outPath = dataDir
-    .. "/battery-m3e-v8-"
+    .. "/"
+    .. ICON_CACHE_PREFIX
     .. tostring(percent)
     .. (charging and "c" or "d")
     .. (powerSaver and "s" or "n")
@@ -660,114 +546,40 @@ local function regenerate(cfg, percent, charging, powerSaver, dataDir, bgOverrid
     .. (lowPeripheral and "-lp" or "")
     .. ".png"
 
-  if noctalia.fileExists(outPath) then
-    noctalia.state.set(
-      "battery_icon",
-      { path = outPath, percent = percent, charging = charging, powerSaver = powerSaver }
-    )
+  if renderedPaths[outPath] then
+    state.icon = { path = outPath, percent = percent, charging = charging, powerSaver = powerSaver }
+    if onSettled then
+      onSettled(true)
+    else
+      publishState()
+    end
     return
   end
 
-  -- Paint the empty body, then composite a rectangular level fill through
-  -- a body-shaped mask. This produces Android's straight vertical level
-  -- boundary while retaining the body's rounded outer edge; drawing a
-  -- second rounded rectangle here gives the fill a visibly incorrect
-  -- rounded boundary at 20% and 50%.
-  local fillX = 4 + math.floor(86 * math.clamp(fillPercent, 0, 100) / 100)
-  local cmd = "@magick@ -size 128x64 xc:none "
-    .. "-fill '"
-    .. cfg.emptyColor
-    .. "' -draw 'path \""
-    .. BODY_PATH
-    .. "\"' "
-    .. "\\( -size 128x64 xc:none -fill '"
-    .. bg
-    .. "' -draw 'rectangle 4,6 "
-    .. tostring(fillX)
-    .. ",58' "
-    .. "\\( -size 128x64 xc:none -fill white -draw 'path \""
-    .. BODY_PATH
-    .. "\"' \\) -compose DstIn -composite \\) -compose Over -composite "
-
-  if charging then
-    cmd = cmd
-      .. "-fill '"
-      .. boltColor
-      .. "' -stroke '"
-      .. fg
-      .. "' -strokewidth "
-      .. tostring(BOLT_STROKE_WIDTH)
-      .. " -draw 'polygon "
-      .. BOLT_POLYGON
-      .. "' "
-  elseif powerSaver then
-    -- Punch the gap first: DstOut with the oversized glyph clears both the
-    -- body pixels it overlaps and a margin around the rest, then -compose
-    -- Over restores normal drawing for the "+" itself. The bolt solves the
-    -- same problem with a stroke, which doesn't work here -- a stroke would
-    -- paint a colour, and what this needs is actual transparency so the bar
-    -- shows through, matching Android's cut-out.
-    cmd = cmd .. "\\( -size 128x64 xc:none -fill white"
-    for _, arm in ipairs(PLUS_GAP_ARMS) do
-      cmd = cmd .. " -draw 'rectangle " .. arm .. "'"
-    end
-    cmd = cmd .. " \\) -compose DstOut -composite -compose Over "
-    cmd = cmd .. "-fill '" .. cfg.powerSaverPlusColor .. "' "
-    for _, arm in ipairs(PLUS_ARMS) do
-      cmd = cmd .. "-draw 'rectangle " .. arm .. "' "
-    end
-  else
-    cmd = cmd .. "-fill '" .. cfg.emptyColor .. "' -draw 'roundrectangle " .. TERMINAL .. "' "
-  end
-
-  -- The full canvas includes the terminal/bolt area, so -17 places the
-  -- text at x=47: the exact horizontal center of the 4..90 body.
-  cmd = cmd
-    .. "-gravity center -fill '"
-    .. fg
-    .. "' -stroke none -font '@font@' -pointsize 48 -annotate -17+2 '"
-    .. label
-    .. "' "
-
-  if lowPeripheral then
-    cmd = cmd
-      .. "-fill '"
-      .. cfg.lowColor
-      .. "' -stroke none -draw '"
-      .. PERIPHERAL_BADGE_DRAW
-      .. "' "
-  end
-
-  cmd = cmd .. "'" .. outPath .. "'"
-
-  noctalia.runAsync(cmd, function(result)
+  local argv = buildMagickArgv(cfg, bg, fg, fillPercent, boltColor, label, charging, powerSaver, lowPeripheral, outPath)
+  runAsync(argv, function(result)
     if result.exitCode == 0 then
-      noctalia.state.set(
-      "battery_icon",
-      { path = outPath, percent = percent, charging = charging, powerSaver = powerSaver }
-    )
+      renderedPaths[outPath] = true
+      state.icon = { path = outPath, percent = percent, charging = charging, powerSaver = powerSaver }
+      if onSettled then
+        onSettled(true)
+      else
+        publishState()
+      end
     else
       noctalia.log("battery-icon: magick failed: " .. trim(result.stderr))
+      if onSettled then
+        onSettled(false)
+      end
     end
   end, 5000)
 end
 
--- Renders the next queued pulse frame, if any, and reports whether the
--- caller should keep ticking fast (true) or fall back to normal poll
--- cadence (false — nothing was pending, or this was the last frame). Each
--- frame carries its own hold time: advanceAnim sets the *next* tick's
--- interval to the frame it just rendered, so a flash can stay lit briefly
--- and the real color can hold longer, instead of every step taking the same
--- amount of time. The frames in anim.frames run first; one further call
--- renders the *real* tier color (color = nil) so the icon actually settles
--- on the true state instead of being left on a flash color forever.
 local function advanceAnim()
   if pendingAnim == nil then
     return false
   end
   local anim = pendingAnim
-  -- A low battery keeps the critical strobe alive until a subsequent power
-  -- or charge event replaces it with a non-low render.
   if anim.loop and anim.index > #anim.frames then
     anim.index = 1
   end
@@ -812,10 +624,6 @@ local function advanceAnim()
   return not finished
 end
 
--- Builds an alternating on/off frame list: `flashColor` held for `onMs`,
--- then `targetColor` (the real color the icon settles back on between
--- blinks) held for `offMs`, repeated `blinks` times. A short onMs/long offMs
--- pairing is what makes this read as a *flash* rather than an even blink.
 local function strobeFrames(targetColor, flashColor, blinks, onMs, offMs)
   local frames = {}
   for _ = 1, blinks do
@@ -840,23 +648,14 @@ local function startStrobe(cfg, percent, charging, powerSaver, dataDir, frames, 
   advanceAnim()
 end
 
--- ImageMagick (and resolveColor) also accept #RGB/#RGBA/#RRGGBBAA; only
--- plain #RRGGBB round-trips through the on/off alternation strobeFrames
--- builds, so any caller skips straight to the real icon instead of
--- strobing a mis-parsed color.
 local function isStrobeSafe(color)
   return color:match("^#%x%x%x%x%x%x$") ~= nil
 end
 
-local CHARGE_FILL_STEPS = 4 -- frames per rise from the real level to 100%
+local CHARGE_FILL_STEPS = 4
 local CHARGE_FILL_STEP_MS = 260
 local CHARGE_FILL_CYCLES = 3
 
--- The classic "plugged in" animation: when external power is connected,
--- sweep the visible level from the battery's real level up to 100%. The
--- final non-animation frame restores the real level, since the icon must not
--- claim that the battery is actually full. The printed number stays the real
--- percent throughout.
 local function chargeSweepFrames(cfg, percent)
   local frames = {}
   local startPercent = math.clamp(cfg.chargeLimitAsFull and normalizedPercent(cfg, percent) or percent, 0, 100)
@@ -869,40 +668,15 @@ local function chargeSweepFrames(cfg, percent)
   return frames
 end
 
-local function startChargePulse(cfg, percent, charging, powerSaver, dataDir, lowPeripheral)
-  startStrobe(cfg, percent, charging, powerSaver, dataDir, chargeSweepFrames(cfg, percent), lowPeripheral)
-end
-
--- Plugging in gets the "filling up" animation above; unplugging just cuts
--- straight to the real (discharging) icon, no animation. This matches how
--- Android/iOS/macOS/Windows all treat a disconnect -- an instant icon swap,
--- never a flash -- plugging in is the only moment any of them animate. The
--- existing unplug sound chime (charging_sound_enabled) already carries the
--- "something changed" cue on its own.
-local function startPulse(cfg, percent, charging, powerSaver, dataDir, lowPeripheral)
-  if charging then
-    startChargePulse(cfg, percent, charging, powerSaver, dataDir, lowPeripheral)
-  else
-    regenerate(cfg, percent, charging, powerSaver, dataDir, nil, nil, nil, lowPeripheral)
-  end
-end
-
 local CRITICAL_BLINKS = 3
-local CRITICAL_ON_MS = 350 -- deliberate, clearly visible permanent blink
+local CRITICAL_ON_MS = 350
 local CRITICAL_OFF_MS = 350
-local CRITICAL_COLOR = "#FF1E1E" -- more saturated than low_color, so this alarm reads as its own color, not just "the low-battery icon again"
+local CRITICAL_COLOR = "#FF1E1E"
 
--- A slower, longer-held strobe toward a distinct alarm red. It starts when
--- the battery enters the low tier and loops for as long as the battery stays
--- low and unplugged. Deliberately paced differently from startPulse's quick
--- flash (long on / short off vs. short on / long off) so the two are never
--- mistaken for each other.
-local function startCriticalPulse(cfg, percent, charging, powerSaver, dataDir, lowPeripheral)
-  -- Alternate a vivid alarm red with the empty level. Alternating two red
-  -- shades was technically animated but visually appeared static.
+local function startCriticalPulse(cfg, percent, charging, powerSaver, dataDir, lowPeripheral, onSettled)
   local target = cfg.emptyColor
   if not isStrobeSafe(target) then
-    regenerate(cfg, percent, charging, powerSaver, dataDir, nil, nil, nil, lowPeripheral)
+    regenerate(cfg, percent, charging, powerSaver, dataDir, nil, nil, nil, lowPeripheral, onSettled)
     return
   end
   startStrobe(
@@ -915,16 +689,269 @@ local function startCriticalPulse(cfg, percent, charging, powerSaver, dataDir, l
     lowPeripheral,
     true
   )
+  if onSettled then
+    onSettled(true)
+  end
 end
 
-local function publishTdp()
-  noctalia.state.set(TDP_STATE, {
-    available = tdpSnapshot.available,
-    watts = tdpSnapshot.watts,
-    minWatts = tdpSnapshot.minWatts,
-    maxWatts = tdpSnapshot.maxWatts,
-  })
+-- ── System telemetry (decoupled from fan controls) ───────────────────────────
+
+local function readSystemTelemetry(cb)
+  local stats = SYSFS_ROOT == "" and noctalia.systemStats() or nil
+  local needTemp = true
+  local needLoad = true
+
+  if stats ~= nil then
+    if stats.cpu and stats.cpu.tempC ~= nil then
+      state.system.temp = math.floor(stats.cpu.tempC + 0.5)
+      needTemp = false
+    end
+    if stats.loadAvg and #stats.loadAvg >= 3 then
+      state.system.loadAvg = {
+        one = tonumber(stats.loadAvg[1]) or 0,
+        five = tonumber(stats.loadAvg[2]) or 0,
+        fifteen = tonumber(stats.loadAvg[3]) or 0,
+      }
+      needLoad = false
+    end
+  end
+
+  if not needTemp and not needLoad then
+    cb()
+    return
+  end
+
+  local paths = {}
+  local tempIdx, loadIdx = nil, nil
+  if needTemp then
+    tempIdx = #paths + 1
+    paths[tempIdx] = SYSFS_ROOT .. "/sys/class/thermal/thermal_zone0/temp"
+  end
+  if needLoad then
+    loadIdx = #paths + 1
+    paths[loadIdx] = SYSFS_ROOT .. "/proc/loadavg"
+  end
+
+  readFilesAsync(paths, function(res)
+    if tempIdx and res[tempIdx] then
+      local rawTemp = tonumber(trim(res[tempIdx]))
+      if rawTemp then
+        state.system.temp = math.floor(rawTemp / 1000 + 0.5)
+      end
+    end
+    if loadIdx and res[loadIdx] then
+      local one, five, fifteen = res[loadIdx]:match("^%s*(%S+)%s+(%S+)%s+(%S+)")
+      if one then
+        state.system.loadAvg = {
+          one = tonumber(one) or 0,
+          five = tonumber(five) or 0,
+          fifteen = tonumber(fifteen) or 0,
+        }
+      end
+    end
+    cb()
+  end)
 end
+
+-- ── Fan detection & sysfs/procfs reads ───────────────────────────────────────
+
+local function detectFanBackend(cb)
+  if fanDetected then
+    cb()
+    return
+  end
+
+  readFileAsync(SYSFS_ROOT .. "/proc/acpi/ibm/fan", function(raw, _err)
+    if raw and raw ~= "" then
+      fanBackend = "thinkpad"
+      fanDir = nil
+      fanChannels = {}
+      fanDetected = true
+      cb()
+      return
+    end
+
+    local hwmonRoot = SYSFS_ROOT .. "/sys/class/hwmon"
+    local entries = noctalia.listDir(hwmonRoot)
+    if type(entries) ~= "table" or #entries == 0 then
+      fanBackend = "none"
+      fanDir = nil
+      fanChannels = {}
+      fanDetected = true
+      cb()
+      return
+    end
+
+    table.sort(entries)
+    local dirs = {}
+    local namePaths = {}
+    for _, entry in ipairs(entries) do
+      if entry:match("^hwmon%d+$") then
+        local d = hwmonRoot .. "/" .. entry
+        table.insert(dirs, d)
+        table.insert(namePaths, d .. "/name")
+      end
+    end
+
+    readFilesAsync(namePaths, function(names)
+      fanBackend = "none"
+      fanDir = nil
+      fanChannels = {}
+      for i = 1, #dirs do
+        local content = names[i]
+        local name = trim(content)
+        if KNOWN_HWMON[name] then
+          local dir = dirs[i]
+          local files = noctalia.listDir(dir) or {}
+          local fileSet = {}
+          for _, f in ipairs(files) do
+            fileSet[f] = true
+          end
+          local chans = {}
+          for ch = 1, MAX_HWMON_CHANNELS do
+            if fileSet["pwm" .. tostring(ch)] then
+              table.insert(chans, ch)
+            end
+          end
+          if #chans > 0 then
+            fanBackend = "hwmon"
+            fanDir = dir
+            fanChannels = chans
+            break
+          end
+        end
+      end
+      fanDetected = true
+      cb()
+    end)
+  end)
+end
+
+local function readFanAsync(cb)
+  if noctalia.getConfig("show_fan_controls") == false then
+    state.fan.available = false
+    cb()
+    return
+  end
+
+  detectFanBackend(function()
+    state.fan.backend = fanBackend
+    if fanBackend == "thinkpad" then
+      readFileAsync(SYSFS_ROOT .. "/proc/acpi/ibm/fan", function(body, _err)
+        if not body or body == "" then
+          state.fan.available = false
+          cb()
+          return
+        end
+        local speed = tonumber(body:match("speed:%s*(%d+)"))
+        local level = trim(body:match("level:%s*(%S+)") or "auto"):lower()
+        state.fan.available = speed ~= nil
+        state.fan.rpm = speed or 0
+        if level == "disengaged" then
+          state.fan.mode, state.fan.percent = "full", 100
+        elseif level == "auto" then
+          state.fan.mode, state.fan.percent = "auto", 0
+        else
+          local numeric = tonumber(level)
+          state.fan.mode = "manual"
+          state.fan.percent = numeric and math.floor(numeric * 100 / 7 + 0.5) or 50
+        end
+        cb()
+      end)
+    elseif fanBackend == "hwmon" and fanDir and #fanChannels > 0 then
+      local paths = {}
+      for _, ch in ipairs(fanChannels) do
+        local s = tostring(ch)
+        table.insert(paths, fanDir .. "/pwm" .. s)
+        table.insert(paths, fanDir .. "/pwm" .. s .. "_enable")
+        table.insert(paths, fanDir .. "/fan" .. s .. "_input")
+      end
+      readFilesAsync(paths, function(res)
+        local maxRpm = 0
+        local firstPwm, firstEnable = nil, nil
+        for i = 1, #fanChannels do
+          local base = (i - 1) * 3
+          local pwm = tonumber(trim(res[base + 1]))
+          local enable = tonumber(trim(res[base + 2]))
+          local rpm = tonumber(trim(res[base + 3])) or 0
+          if i == 1 then
+            firstPwm, firstEnable = pwm, enable
+          end
+          if rpm > maxRpm then
+            maxRpm = rpm
+          end
+        end
+        fanCurrentPwm = firstPwm
+        state.fan.available = #fanChannels > 0
+        state.fan.rpm = maxRpm
+        if firstEnable == 2 then
+          state.fan.mode, state.fan.percent = "auto", 0
+        elseif firstEnable == 1 and firstPwm == 255 then
+          state.fan.mode, state.fan.percent = "full", 100
+        elseif firstEnable == 1 then
+          state.fan.mode = "manual"
+          state.fan.percent = firstPwm and math.floor(firstPwm * 100 / 255 + 0.5) or 50
+        end
+        cb()
+      end)
+    else
+      state.fan.available = false
+      cb()
+    end
+  end)
+end
+
+local function manualStartPercent()
+  if fanBackend == "hwmon" and fanCurrentPwm ~= nil then
+    return math.clamp(math.floor(fanCurrentPwm * 100 / 255 + 0.5), 0, 100)
+  end
+  return 50
+end
+
+local function setFan(mode, percent)
+  local argv = nil
+  if fanBackend == "thinkpad" then
+    local level = "auto"
+    if mode == "full" then
+      level = "disengaged"
+    elseif mode == "manual" then
+      local normalized = math.clamp(math.floor(tonumber(percent) or manualStartPercent()), 0, 100)
+      level = tostring(math.clamp(math.floor(normalized * 7 / 100 + 0.5), 0, 7))
+    end
+    argv = {
+      "/bin/sh",
+      "-c",
+      'printf "level %s\\n" "$1" > "$2"',
+      "_",
+      level,
+      SYSFS_ROOT .. "/proc/acpi/ibm/fan",
+    }
+  elseif fanBackend == "hwmon" and fanDir and #fanChannels > 0 then
+    local enableStr = mode == "auto" and "2" or "1"
+    local targetPct = mode == "full" and 100 or math.clamp(math.floor(tonumber(percent) or manualStartPercent()), 0, 100)
+    local pwmStr = mode == "auto" and "" or tostring(math.clamp(math.floor(targetPct * 255 / 100 + 0.5), 0, 255))
+    local script = 'en="$1"; pwm="$2"; dir="$3"; shift 3; for ch in "$@"; do printf "%s\\n" "$en" > "$dir/pwm${ch}_enable" || exit 1; if [ -n "$pwm" ]; then printf "%s\\n" "$pwm" > "$dir/pwm${ch}" || exit 1; fi; done'
+    argv = { "/bin/sh", "-c", script, "_", enableStr, pwmStr, fanDir }
+    for _, ch in ipairs(fanChannels) do
+      table.insert(argv, tostring(ch))
+    end
+  end
+
+  if argv == nil then
+    return
+  end
+  runAsync(argv, function(result)
+    if result.exitCode ~= 0 then
+      noctalia.notifyError(noctalia.tr("notify.fan_error_title"), noctalia.tr("notify.fan_error_body"))
+      noctalia.log("battery-icon: fan change failed: " .. trim(result.stderr))
+    end
+    readFanAsync(function()
+      publishState()
+    end)
+  end, 5000)
+end
+
+-- ── TDP control ──────────────────────────────────────────────────────────────
 
 local function parseTdp(output)
   local limits = {}
@@ -934,7 +961,6 @@ local function parseTdp(output)
       limits[name] = tonumber(value)
     end
   end
-
   local current = limits["STAPM LIMIT"] or limits["PPT LIMIT FAST"] or limits["PPT LIMIT SLOW"]
   if current == nil then
     return nil
@@ -942,44 +968,47 @@ local function parseTdp(output)
   return math.floor(current + 0.5)
 end
 
-local function readTdp()
-  if noctalia.getConfig("show_tdp_controls") ~= true or tdpReading or tdpReadDone then
+local function readTdp(force, cb)
+  if noctalia.getConfig("show_tdp_controls") ~= true then
+    state.tdp.available = false
+    if cb then cb() end
+    return
+  end
+  if tdpReading or (tdpReadDone and not force) then
+    if cb then cb() end
     return
   end
   tdpReading = true
-  noctalia.runAsync("@pkexec@ @ryzenadj_tdp@ --info", function(result)
+  runAsync({ PKEXEC_BIN, RYZENADJ_TDP_BIN, "--info" }, function(result)
     tdpReading = false
     tdpReadDone = true
     local minimum, maximum = tdpRange()
+    state.tdp.minWatts = minimum
+    state.tdp.maxWatts = maximum
     local watts = result.exitCode == 0 and parseTdp(result.stdout) or nil
     if watts == nil then
+      state.tdp.available = false
       noctalia.log("battery-icon: TDP read failed: " .. trim(result.stderr))
     else
-      tdpSnapshot.available = true
-      tdpSnapshot.minWatts = minimum
-      tdpSnapshot.maxWatts = maximum
-      tdpSnapshot.watts = math.clamp(watts, minimum, maximum)
-      publishTdp()
+      state.tdp.available = true
+      state.tdp.watts = math.clamp(watts, minimum, maximum)
+    end
+    if cb then
+      cb()
+    else
+      publishState()
     end
   end, 5000)
 end
 
--- ppd-react applies the new TDP asynchronously after the power-profile
--- change. Re-read after a short settling period so the panel follows the
--- controller instead of retaining the value from before the profile switch.
-local function refreshTdp()
-  if tdpRefreshPending then
+local function scheduleTdpRefresh()
+  if noctalia.getConfig("show_tdp_controls") ~= true then
     return
   end
-  tdpRefreshPending = true
-  noctalia.runAsync("@sleep@ 1", function(result)
-    tdpRefreshPending = false
-    if result.exitCode ~= 0 then
-      return
-    end
-    tdpReadDone = false
-    readTdp()
-  end, 5000)
+  tdpRefreshDueAt = noctalia.nowMs() + 1000
+  if pendingAnim == nil then
+    noctalia.setUpdateInterval(250)
+  end
 end
 
 local function setTdp(value)
@@ -987,243 +1016,622 @@ local function setTdp(value)
     return
   end
   local minimum, maximum = tdpRange()
-  local watts = math.clamp(math.floor(tonumber(value) or tdpSnapshot.watts), minimum, maximum)
+  local watts = math.clamp(math.floor(tonumber(value) or state.tdp.watts), minimum, maximum)
   local milliwatts = tostring(watts * 1000)
-  local command = "@pkexec@ @ryzenadj_tdp@"
-    .. " --stapm-limit="
-    .. milliwatts
-    .. " --fast-limit="
-    .. milliwatts
-    .. " --slow-limit="
-    .. milliwatts
-    .. " --apu-slow-limit="
-    .. milliwatts
-  noctalia.runAsync(command, function(result)
+  runAsync({
+    PKEXEC_BIN,
+    RYZENADJ_TDP_BIN,
+    "--stapm-limit=" .. milliwatts,
+    "--fast-limit=" .. milliwatts,
+    "--slow-limit=" .. milliwatts,
+    "--apu-slow-limit=" .. milliwatts,
+  }, function(result)
     if result.exitCode ~= 0 then
       noctalia.notifyError(noctalia.tr("notify.tdp_error_title"), noctalia.tr("notify.tdp_error_body"))
       noctalia.log("battery-icon: TDP change failed: " .. trim(result.stderr))
       return
     end
-    tdpSnapshot.available = true
-    tdpSnapshot.minWatts = minimum
-    tdpSnapshot.maxWatts = maximum
-    tdpSnapshot.watts = watts
-    publishTdp()
+    state.tdp.available = true
+    state.tdp.minWatts = minimum
+    state.tdp.maxWatts = maximum
+    state.tdp.watts = watts
+    publishState()
   end, 5000)
 end
 
--- `powerprofilesctl get` is a Python script (~50 ms of CPU per call); the
--- same answer is one cheap busctl property read. powerprofilesctl stays as
--- the fallback for a daemon that only exposes the newer bus name.
-local PROFILE_READ_CMD = "@busctl@ --system get-property net.hadess.PowerProfiles /net/hadess/PowerProfiles "
-  .. "net.hadess.PowerProfiles ActiveProfile 2>/dev/null || @powerprofilesctl@ get 2>/dev/null"
+-- ── Peripheral devices (UPower, gated to panel-open or slow cadence) ─────────
 
--- busctl prints `s "balanced"`; powerprofilesctl prints a bare `balanced`.
-local function parseProfile(output)
-  local text = trim(output)
-  return text:match('^s "([^"]*)"$') or text
-end
-
-local function poll()
-  readFan()
-  readTdp()
-  local cfg = settings()
-  local statusPath = "/sys/class/power_supply/" .. cfg.device .. "/status"
-
-  noctalia.runAsync(batteryCommand(cfg.device), function(capResult)
-    -- Two lines: level, then the firmware's charge limit (blank if none).
-    local lines = string.split(capResult.stdout or "", "\n")
-    local percent = parseNumber(lines[1] or "")
-    if percent == nil then
-      return
-    end
-    local reportedLimit = parseNumber(lines[2] or "")
-
-    noctalia.runAsync("cat " .. statusPath, function(statusResult)
-      local status = trim(statusResult.stdout)
-
-      noctalia.runAsync(AC_ONLINE_CMD, function(acResult)
-        -- The battery's own status describes *current flow*, not whether a
-        -- charger is attached. Once the pack sits above the EC's charge
-        -- limit, firmware does maintenance cycling: BAT0 alternates
-        -- "Charging" and "Discharging" every minute or so with the charger
-        -- never leaving the wall (current_now even vanishes with ENODEV
-        -- while idle). Deriving the plugged state from status therefore made
-        -- the icon, the pulse and the plug/unplug sounds flap on that same
-        -- cycle. AC_ONLINE_CMD answers the question we actually mean, and
-        -- stays put across the whole maintenance cycle.
-        local acOnline = trim(acResult.stdout)
-        local charging
-        if acOnline:match("^b ") ~= nil then
-          charging = acOnline == "b false" -- upower OnBattery
-        elseif acOnline ~= "" then
-          charging = acOnline:match("1") ~= nil -- sysfs line-power online
+local function parseUpowerInfo(path, output)
+  local percent = nil
+  local model = nil
+  local kind = ""
+  local devState = ""
+  local serial = ""
+  for line in (output or ""):gmatch("[^\n]+") do
+    local p = line:match("^%s*percentage:%s*(%d+)%%")
+    if p then
+      percent = tonumber(p)
+    else
+      local m = line:match("^%s*model:%s*(.+)$")
+      if m then
+        model = trim(m)
+      else
+        local s = line:match("^%s*state:%s*(.+)$")
+        if s then
+          devState = trim(s)
         else
-          -- Neither upower nor a Mains supply: last-resort status heuristic.
-          -- "Not charging" is the power_supply ABI's "AC present but battery
-          -- not accepting current", so it counts as plugged in too.
-          charging = status == "Charging" or status == "Full" or status == "Not charging"
-        end
-
-        -- Plugged in, yet the firmware has stopped charging: whatever the
-        -- battery sits at now is at or just under its cap. "Full" counts as
-        -- 100, so a normal battery correctly learns no limit at all.
-        if charging and (status == "Not charging" or status == "Full") then
-          local observed = status == "Full" and 100 or percent
-          -- A pause well down the range is a thermal or protection stop, not
-          -- a cap. Learning it would be actively dangerous: a "limit" of 40
-          -- rescales 30% real charge to 75%, suppressing the low-battery
-          -- color exactly when it matters. Firmware caps are offered at 60/
-          -- 80/100 in practice, so ignore anything implausibly low.
-          if observed >= MIN_LEARNABLE_LIMIT and (learnedLimit == nil or observed > learnedLimit) then
-            learnedLimit = observed
-          end
-        end
-        local limit, limitSource = effectiveLimit(cfg, reportedLimit)
-        cfg.fullAt = limit
-
-        noctalia.runAsync(PROFILE_READ_CMD, function(profileResult)
-          local profile = parseProfile(profileResult.stdout)
-          local powerSaver
-          if profile == "" then
-            powerSaver = lastPowerSaver
-            noctalia.log(
-              "battery-icon: power profile read failed (exit "
-                .. tostring(profileResult.exitCode)
-                .. "), keeping "
-                .. tostring(powerSaver)
-            )
+          local ser = line:match("^%s*serial:%s*(.+)$")
+          if ser then
+            serial = trim(ser)
           else
-            if profile ~= lastProfile then
-              noctalia.log("battery-icon: power profile -> " .. profile)
-              lastProfile = profile
-            end
-            powerSaver = profile == "power-saver"
-            lastPowerSaver = powerSaver
-          end
-          -- nil lastCharging means this is the first read since (re)start: never
-          -- an edge, so a charger already connected doesn't fire the sound/pulse.
-          local edge = lastCharging ~= nil and lastCharging ~= charging
-
-          if edge and noctalia.getConfig("charging_sound_enabled") then
-            if charging and soundReady.charging then
-              noctalia.sound.play("charging")
-            elseif not charging and soundReady.unplug then
-              noctalia.sound.play("unplug")
+            local k = trim(line)
+            if k == "mouse" or k == "keyboard" or k == "phone" or k == "tablet" or k == "touchpad" or k == "headset" or k == "headphones" then
+              kind = k
             end
           end
-          lastCharging = charging
-
-          -- Low charge blinks only while the battery is discharging. A low
-          -- battery that is already plugged in gets the charging animation
-          -- (on the edge) or the steady charging colour (afterwards).
-          -- Use the discharging tier calculation so charge-limit rescaling
-          -- still applies without making charging itself look low.
-          local isLow = not charging and tierColor(cfg, percent, false) == cfg.lowColor
-
-          readCaffeine(function(caffeineEnabled)
-            noctalia.runAsync(detailsCommand(cfg.device), function(detailsResult)
-              -- Always publish panel data, even when the rendered icon is
-              -- unchanged (for example, a wireless mouse can change charge
-              -- while the laptop battery stays at 80%).
-              local details = publishDetails(
-                percent,
-                charging,
-                status,
-                profile ~= "" and profile or (lastProfile or ""),
-                cfg.fullAt,
-                limitSource == "learned",
-                caffeineEnabled,
-                detailsResult.stdout
-              )
-              local lowPeripheral = hasLowPeripheral(cfg, details.devices)
-
-              local key = tostring(percent)
-                .. (charging and "c" or "d")
-                .. (powerSaver and "s" or "n")
-                .. tostring(cfg.fullAt)
-                .. tostring(cfg.chargeLimitAsFull)
-                .. tostring(cfg.scalePercentageToChargeLimit)
-                .. tostring(cfg.lowThreshold)
-                .. tostring(cfg.mediumThreshold)
-                .. cfg.lowColor
-                .. cfg.mediumColor
-                .. cfg.highColor
-                .. cfg.chargingColor
-                .. cfg.chargingBoltColor
-                .. cfg.textColor
-                .. cfg.emptyColor
-                .. tostring(lowPeripheral)
-
-              if key == lastKey then
-                return
-              end
-              lastKey = key
-
-              local dataDir = noctalia.pluginDataDir()
-              if dataDir == nil then
-                return
-              end
-
-              -- A plug-in edge gets the level sweep. On unplug, a low
-              -- battery must immediately enter its permanent warning strobe
-              -- instead of waiting for the next relaxed poll interval.
-              if edge and charging then
-                startPulse(cfg, percent, charging, powerSaver, dataDir, lowPeripheral)
-              elseif isLow then
-                startCriticalPulse(cfg, percent, charging, powerSaver, dataDir, lowPeripheral)
-              elseif edge then
-                startPulse(cfg, percent, charging, powerSaver, dataDir, lowPeripheral)
-              else
-                pendingAnim = nil
-                regenerate(cfg, percent, charging, powerSaver, dataDir, nil, nil, nil, lowPeripheral)
-              end
-            end, 5000)
-          end)
-        end, 5000)
-      end, 5000)
-    end, 5000)
-  end, 5000)
+        end
+      end
+    end
+  end
+  if percent == nil then
+    return nil
+  end
+  local fallbackLabel = path:match("([^/]+)$") or path
+  return {
+    label = (model and model ~= "") and model or fallbackLabel,
+    percent = percent,
+    kind = kind,
+    state = devState,
+    serial = serial,
+  }
 end
 
-local function setFan(mode, percent)
-  local command = fanWriteCommand(mode, percent)
-  if command == nil then
+local function readPeripheralsAsync(mainDevice, cb)
+  local now = noctalia.nowMs()
+  local wantBg = noctalia.getConfig("show_peripheral_low_badge") ~= false
+  local due = lastPeripheralReadMs == 0 or (now - lastPeripheralReadMs) >= PERIPHERAL_BG_INTERVAL_MS
+  if not panelOpen and (not wantBg or not due) then
+    cb(cachedDevices)
     return
   end
-  noctalia.runAsync(command, function(result)
-    if result.exitCode ~= 0 then
-      noctalia.notifyError(noctalia.tr("notify.fan_error_title"), noctalia.tr("notify.fan_error_body"))
-      noctalia.log("battery-icon: fan change failed: " .. trim(result.stderr))
+
+  local mainPath = "/org/freedesktop/UPower/devices/battery_" .. mainDevice
+  runAsync({ UPOWER_BIN, "-e" }, function(res)
+    if res.exitCode ~= 0 then
+      cb(cachedDevices)
+      return
     end
-    readFan()
+    local targets = {}
+    for line in (res.stdout or ""):gmatch("[^\n]+") do
+      local d = trim(line)
+      if d ~= "" and d ~= mainPath and d ~= "/org/freedesktop/UPower/devices/DisplayDevice" then
+        table.insert(targets, d)
+      end
+    end
+    if #targets == 0 then
+      lastPeripheralReadMs = noctalia.nowMs()
+      cachedDevices = {}
+      cb(cachedDevices)
+      return
+    end
+
+    local collected = {}
+    local seenSerials = {}
+    local idx = 1
+    local function nextDev()
+      if idx > #targets then
+        lastPeripheralReadMs = noctalia.nowMs()
+        cachedDevices = collected
+        cb(collected)
+        return
+      end
+      local devPath = targets[idx]
+      idx += 1
+      runAsync({ UPOWER_BIN, "-i", devPath }, function(infoRes)
+        if infoRes.exitCode == 0 then
+          local parsed = parseUpowerInfo(devPath, infoRes.stdout)
+          if parsed and (parsed.serial == "" or not seenSerials[parsed.serial]) then
+            if parsed.serial ~= "" then
+              seenSerials[parsed.serial] = true
+            end
+            table.insert(collected, {
+              label = parsed.label,
+              percent = parsed.percent,
+              kind = parsed.kind,
+              state = parsed.state,
+            })
+          end
+        end
+        nextDev()
+      end, 3000)
+    end
+    nextDev()
+  end, 4000)
+end
+
+-- ── Async probes (sysfs + D-Bus) ─────────────────────────────────────────────
+
+local function readSysfsMainsOnline(cb)
+  local psRoot = SYSFS_ROOT .. "/sys/class/power_supply"
+  local entries = noctalia.listDir(psRoot)
+  if type(entries) ~= "table" or #entries == 0 then
+    cb(nil)
+    return
+  end
+  local dirs = {}
+  local typePaths = {}
+  for _, entry in ipairs(entries) do
+    local d = psRoot .. "/" .. entry
+    table.insert(dirs, d)
+    table.insert(typePaths, d .. "/type")
+  end
+  readFilesAsync(typePaths, function(types)
+    local onlinePaths = {}
+    for i = 1, #dirs do
+      if trim(types[i]) == "Mains" then
+        table.insert(onlinePaths, dirs[i] .. "/online")
+      end
+    end
+    if #onlinePaths == 0 then
+      cb(nil)
+      return
+    end
+    readFilesAsync(onlinePaths, function(onlines)
+      for i = 1, #onlinePaths do
+        if trim(onlines[i]) == "1" then
+          cb(true)
+          return
+        end
+      end
+      cb(false)
+    end)
+  end)
+end
+
+local function readUpowerDeviceProps(device, cb)
+  local devObj = "/org/freedesktop/UPower/devices/battery_" .. device
+  local results = {}
+  local pending = 2
+
+  local function doneOne()
+    pending -= 1
+    if pending == 0 then
+      cb(results)
+    end
+  end
+
+  runAsync({
+    BUSCTL_BIN, "--system", "get-property",
+    "org.freedesktop.UPower", devObj, "org.freedesktop.UPower.Device", "Percentage",
+  }, function(r)
+    if r.exitCode == 0 then
+      results.percent = parseNumber(r.stdout)
+    end
+    doneOne()
+  end, 4000)
+
+  runAsync({
+    BUSCTL_BIN, "--system", "get-property",
+    "org.freedesktop.UPower", devObj, "org.freedesktop.UPower.Device", "ChargeThresholdEnabled",
+  }, function(r)
+    if r.exitCode == 0 and trim(r.stdout) == "b true" then
+      runAsync({
+        BUSCTL_BIN, "--system", "get-property",
+        "org.freedesktop.UPower", devObj, "org.freedesktop.UPower.Device", "ChargeEndThreshold",
+      }, function(r2)
+        if r2.exitCode == 0 then
+          results.chargeEndThreshold = parseNumber(r2.stdout)
+        end
+        results.thresholdChecked = true
+        doneOne()
+      end, 4000)
+    else
+      results.thresholdChecked = r.exitCode == 0
+      doneOne()
+    end
+  end, 4000)
+end
+
+local function readUpowerEta(device, status, cb)
+  if not panelOpen then
+    cb(state.details.timeToFull, state.details.timeToEmpty)
+    return
+  end
+  local prop = status == "Charging" and "TimeToFull" or "TimeToEmpty"
+  local devObj = "/org/freedesktop/UPower/devices/battery_" .. device
+  runAsync({
+    BUSCTL_BIN, "--system", "get-property",
+    "org.freedesktop.UPower", devObj, "org.freedesktop.UPower.Device", prop,
+  }, function(r)
+    local val = r.exitCode == 0 and parseNumber(r.stdout) or nil
+    if prop == "TimeToFull" then
+      cb(val, nil)
+    else
+      cb(nil, val)
+    end
+  end, 4000)
+end
+
+local function readAcOnline(cb)
+  runAsync({
+    BUSCTL_BIN, "--system", "get-property",
+    "org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower", "OnBattery",
+  }, function(res)
+    local out = trim(res.stdout)
+    if res.exitCode == 0 and out:match("^b ") ~= nil then
+      cb(out == "b false")
+      return
+    end
+    readSysfsMainsOnline(cb)
+  end, 4000)
+end
+
+local function readPowerProfile(cb)
+  runAsync({
+    BUSCTL_BIN, "--system", "get-property",
+    "net.hadess.PowerProfiles", "/net/hadess/PowerProfiles",
+    "net.hadess.PowerProfiles", "ActiveProfile",
+  }, function(res)
+    local profile = res.exitCode == 0 and parseProfile(res.stdout) or ""
+    if profile ~= "" then
+      cb(profile)
+      return
+    end
+    runAsync({ POWERPROFILESCTL_BIN, "get" }, function(res2)
+      cb(res2.exitCode == 0 and parseProfile(res2.stdout) or "")
+    end, 4000)
+  end, 4000)
+end
+
+local function readCaffeine(cb)
+  runAsync({ SYSTEMCTL_BIN, "--user", "is-active", "--quiet", CAFFEINE_FALLBACK_UNIT }, function(res)
+    if res.exitCode == 0 then
+      cb(true)
+      return
+    end
+    runAsync({ SYSTEMD_INHIBIT_BIN, "--list" }, function(res2)
+      local active = false
+      if res2.exitCode == 0 then
+        for line in (res2.stdout or ""):gmatch("[^\n]+") do
+          if line:find("noctalia", 1, true) and line:find("Caffeine", 1, true) then
+            active = true
+            break
+          end
+        end
+      end
+      cb(active)
+    end, 4000)
+  end, 4000)
+end
+
+-- ── Main poll (re-entrancy guarded, single consolidated publish) ─────────────
+
+local poll
+
+local function finishPoll(gen)
+  if gen ~= pollGen then
+    return
+  end
+  pollInFlight = false
+  if pollQueued and not suspended then
+    pollQueued = false
+    poll()
+  end
+end
+
+poll = function()
+  if suspended then
+    return
+  end
+  if pollInFlight then
+    pollQueued = true
+    return
+  end
+  pollInFlight = true
+  local myGen = pollGen
+  local cfg = settings()
+  local root = SYSFS_ROOT .. "/sys/class/power_supply/" .. cfg.device
+
+  local sysfsPaths = {
+    root .. "/capacity",
+    root .. "/status",
+    root .. "/charge_control_start_threshold",
+    root .. "/charge_control_end_threshold",
+    root .. "/energy_full",
+    root .. "/charge_full",
+    root .. "/energy_full_design",
+    root .. "/charge_full_design",
+    root .. "/power_now",
+    root .. "/current_now",
+    root .. "/voltage_now",
+  }
+
+  local sysfsData = nil
+  local upowerProps = nil
+  local acOnline = nil
+  local profile = nil
+  local caffeineEnabled = false
+  local devices = cachedDevices
+  local remaining = 8
+
+  local function onStageDone()
+    remaining -= 1
+    if remaining > 0 then
+      return
+    end
+    if myGen ~= pollGen then
+      return
+    end
+
+    local sysCap = parseNumber(sysfsData and sysfsData[1] or "")
+    local percent = (upowerProps and upowerProps.percent) or sysCap
+    if percent == nil then
+      publishState()
+      finishPoll(myGen)
+      return
+    end
+
+    local status = trim(sysfsData and sysfsData[2] or "")
+    local sysStart = tonumber(trim(sysfsData and sysfsData[3] or ""))
+    local sysEnd = tonumber(trim(sysfsData and sysfsData[4] or ""))
+    local fullVal = tonumber(trim(sysfsData and (sysfsData[5] or sysfsData[6]) or ""))
+    local designVal = tonumber(trim(sysfsData and (sysfsData[7] or sysfsData[8]) or ""))
+    local powerNow = tonumber(trim(sysfsData and sysfsData[9] or ""))
+    local currentNow = tonumber(trim(sysfsData and sysfsData[10] or ""))
+    local voltageNow = tonumber(trim(sysfsData and sysfsData[11] or ""))
+
+    local reportedLimit = nil
+    if upowerProps and upowerProps.thresholdChecked then
+      reportedLimit = upowerProps.chargeEndThreshold
+    else
+      reportedLimit = sysEnd
+    end
+
+    local charging
+    if acOnline ~= nil then
+      charging = acOnline
+    else
+      charging = status == "Charging" or status == "Full" or status == "Not charging"
+    end
+
+    if charging and (status == "Not charging" or status == "Full") then
+      local observed = status == "Full" and 100 or percent
+      if observed >= MIN_LEARNABLE_LIMIT and (learnedLimit == nil or observed > learnedLimit) then
+        learnedLimit = observed
+      end
+    end
+
+    local limit, limitSource = effectiveLimit(cfg, reportedLimit)
+    cfg.fullAt = limit
+
+    local powerSaver
+    if profile == nil or profile == "" then
+      powerSaver = lastPowerSaver
+    else
+      if profile ~= lastProfile then
+        noctalia.log("battery-icon: power profile -> " .. profile)
+        lastProfile = profile
+      end
+      powerSaver = profile == "power-saver"
+      lastPowerSaver = powerSaver
+    end
+
+    local edge = lastCharging ~= nil and lastCharging ~= charging
+    if edge and noctalia.getConfig("charging_sound_enabled") == true then
+      if charging and soundReady.charging then
+        noctalia.sound.play("charging")
+      elseif not charging and soundReady.unplug then
+        noctalia.sound.play("unplug")
+      end
+    end
+    lastCharging = charging
+
+    local health = nil
+    if fullVal and designVal and designVal > 0 then
+      health = math.clamp(math.round(fullVal * 100 / designVal), 0, 100)
+    end
+
+    local rateWatts = nil
+    if powerNow then
+      rateWatts = math.abs(powerNow) / 1000000
+    elseif currentNow and voltageNow then
+      rateWatts = math.abs(currentNow) * voltageNow / 1e12
+    end
+
+    readUpowerEta(cfg.device, status, function(toFull, toEmpty)
+      if myGen ~= pollGen then
+        return
+      end
+
+      local effectiveProfile = (profile and profile ~= "") and profile or (lastProfile or "")
+      state.details = {
+        percent = percent,
+        charging = status == "Charging",
+        plugged = charging,
+        status = status,
+        powerProfile = POWER_PROFILES[effectiveProfile] and effectiveProfile or "",
+        chargeLimit = cfg.fullAt,
+        thresholdGuessed = limitSource == "learned",
+        caffeineEnabled = caffeineEnabled,
+        health = health,
+        thresholdStart = sysStart,
+        thresholdEnd = sysEnd,
+        rateWatts = rateWatts,
+        timeToFull = toFull,
+        timeToEmpty = toEmpty,
+        devices = devices or {},
+      }
+
+      local lowPeripheral = hasLowPeripheral(cfg, state.details.devices)
+      local isLow = not charging and tierColor(cfg, percent, false) == cfg.lowColor
+
+      local key = tostring(percent)
+        .. (charging and "c" or "d")
+        .. (powerSaver and "s" or "n")
+        .. tostring(cfg.fullAt)
+        .. tostring(cfg.chargeLimitAsFull)
+        .. tostring(cfg.scalePercentageToChargeLimit)
+        .. tostring(cfg.lowThreshold)
+        .. tostring(cfg.mediumThreshold)
+        .. cfg.lowColor
+        .. cfg.mediumColor
+        .. cfg.highColor
+        .. cfg.chargingColor
+        .. cfg.chargingBoltColor
+        .. cfg.powerSaverPlusColor
+        .. cfg.textColor
+        .. cfg.emptyColor
+        .. tostring(lowPeripheral)
+
+      if key == lastKey then
+        publishState()
+        finishPoll(myGen)
+        return
+      end
+
+      local dataDir = noctalia.pluginDataDir()
+      if dataDir == nil or dataDir == "" then
+        publishState()
+        finishPoll(myGen)
+        return
+      end
+
+      local function onIconSettled(ok)
+        if ok then
+          lastKey = key
+        else
+          lastKey = ""
+        end
+        publishState()
+        finishPoll(myGen)
+      end
+
+      if edge and charging then
+        lastKey = key
+        startStrobe(cfg, percent, charging, powerSaver, dataDir, chargeSweepFrames(cfg, percent), lowPeripheral, false)
+        publishState()
+        finishPoll(myGen)
+      elseif isLow then
+        lastKey = key
+        startCriticalPulse(cfg, percent, charging, powerSaver, dataDir, lowPeripheral, onIconSettled)
+      else
+        pendingAnim = nil
+        regenerate(cfg, percent, charging, powerSaver, dataDir, nil, nil, nil, lowPeripheral, onIconSettled)
+      end
+    end)
+  end
+
+  readFilesAsync(sysfsPaths, function(res)
+    sysfsData = res
+    onStageDone()
+  end)
+  readUpowerDeviceProps(cfg.device, function(props)
+    upowerProps = props
+    onStageDone()
+  end)
+  readAcOnline(function(val)
+    acOnline = val
+    onStageDone()
+  end)
+  readPowerProfile(function(prof)
+    profile = prof
+    onStageDone()
+  end)
+  readCaffeine(function(enabled)
+    caffeineEnabled = enabled
+    onStageDone()
+  end)
+  readPeripheralsAsync(cfg.device, function(list)
+    devices = list
+    onStageDone()
+  end)
+  readSystemTelemetry(onStageDone)
+  readFanAsync(function()
+    readTdp(false, onStageDone)
+  end)
+end
+
+-- ── Actions & commands ───────────────────────────────────────────────────────
+
+local function setPowerProfile(targetProfile, showOsd)
+  if not POWER_PROFILES[targetProfile] then
+    return
+  end
+  runAsync({ POWERPROFILESCTL_BIN, "set", targetProfile }, function(result)
+    if result.exitCode ~= 0 then
+      noctalia.notifyError(
+        noctalia.tr("notify.power_profile_error_title"),
+        noctalia.tr("notify.power_profile_error_body")
+      )
+      noctalia.log("battery-icon: power-profile change failed: " .. trim(result.stderr))
+    elseif showOsd then
+      local osd = PROFILE_OSD[targetProfile]
+      if osd then
+        noctalia.osd.show(osd.glyph, noctalia.tr(osd.key))
+      end
+    end
+    scheduleTdpRefresh()
+    poll()
   end, 5000)
 end
 
-local function setCaffeine(enabled)
-  local nativeCommand = "noctalia msg caffeine-" .. (enabled and "enable" or "disable")
-  noctalia.runAsync(nativeCommand, function(nativeResult)
+local function cyclePowerProfile()
+  local current = state.details.powerProfile
+  local nextIndex = 1
+  for i, p in ipairs(PROFILE_ORDER) do
+    if p == current then
+      nextIndex = (i % #PROFILE_ORDER) + 1
+      break
+    end
+  end
+  setPowerProfile(PROFILE_ORDER[nextIndex], true)
+end
+
+local function setCaffeine(enabled, showOsd)
+  local nativeVerb = enabled and "caffeine-enable" or "caffeine-disable"
+  runAsync({ "noctalia", "msg", nativeVerb }, function(nativeResult)
     if nativeResult.exitCode == 0 then
-      -- If this was previously using the compatibility service, native
-      -- Caffeine is now authoritative and should be the sole inhibitor.
-      noctalia.runAsync("@systemctl@ --user stop " .. CAFFEINE_FALLBACK_UNIT, function(_result)
+      if showOsd then
+        noctalia.osd.show(
+          "coffee",
+          noctalia.tr(enabled and "osd.caffeine_on" or "osd.caffeine_off"),
+          { inactive = not enabled }
+        )
+      end
+      runAsync({ SYSTEMCTL_BIN, "--user", "stop", CAFFEINE_FALLBACK_UNIT }, function(_result)
         poll()
       end, 5000)
       return
     end
 
-    local fallbackCommand
+    local fallbackArgv
     if enabled then
-      fallbackCommand = "@systemd_run@ --user --unit="
-        .. CAFFEINE_FALLBACK_UNIT
-        .. " --collect @systemd_inhibit@ --what=idle --mode=block --who=battery-icon --why=Caffeine @sleep@ infinity"
+      fallbackArgv = {
+        SYSTEMD_RUN_BIN,
+        "--user",
+        "--unit=" .. CAFFEINE_FALLBACK_UNIT,
+        "--collect",
+        SYSTEMD_INHIBIT_BIN,
+        "--what=idle",
+        "--mode=block",
+        "--who=battery-icon",
+        "--why=Caffeine",
+        SLEEP_BIN,
+        "infinity",
+      }
     else
-      fallbackCommand = "@systemctl@ --user stop " .. CAFFEINE_FALLBACK_UNIT
+      fallbackArgv = { SYSTEMCTL_BIN, "--user", "stop", CAFFEINE_FALLBACK_UNIT }
     end
-    noctalia.runAsync(fallbackCommand, function(fallbackResult)
+    runAsync(fallbackArgv, function(fallbackResult)
       if fallbackResult.exitCode ~= 0 then
         noctalia.notifyError(noctalia.tr("notify.caffeine_error_title"), noctalia.tr("notify.caffeine_error_body"))
         noctalia.log("battery-icon: caffeine change failed: " .. trim(fallbackResult.stderr))
+      elseif showOsd then
+        noctalia.osd.show(
+          "coffee",
+          noctalia.tr(enabled and "osd.caffeine_on" or "osd.caffeine_off"),
+          { inactive = not enabled }
+        )
       end
       poll()
     end, 5000)
@@ -1234,137 +1642,138 @@ noctalia.state.watch(COMMAND, function(cmd)
   if type(cmd) ~= "table" then
     return
   end
-  if cmd.action == "refresh" then
+  if cmd.action == "panel_visible" then
+    panelOpen = cmd.open == true
+    if panelOpen then
+      poll()
+    end
+  elseif cmd.action == "refresh" then
     poll()
   elseif cmd.action == "set_power_profile" and POWER_PROFILES[cmd.profile] then
-  noctalia.runAsync("@powerprofilesctl@ set " .. cmd.profile, function(result)
-    if result.exitCode ~= 0 then
-      noctalia.notifyError(
-        noctalia.tr("notify.power_profile_error_title"),
-        noctalia.tr("notify.power_profile_error_body")
-      )
-      noctalia.log("battery-icon: power-profile change failed: " .. trim(result.stderr))
-    end
-    poll()
-  end, 5000)
+    setPowerProfile(cmd.profile, cmd.showOsd == true)
+  elseif cmd.action == "cycle_power_profile" then
+    cyclePowerProfile()
   elseif cmd.action == "set_fan_mode" and (cmd.mode == "auto" or cmd.mode == "full" or cmd.mode == "manual") then
-    setFan(cmd.mode, cmd.mode == "manual" and 50 or nil)
+    setFan(cmd.mode, cmd.mode == "manual" and manualStartPercent() or nil)
   elseif cmd.action == "set_fan_percent" then
-    setFan("manual", math.clamp(math.floor(tonumber(cmd.value) or 50), 0, 100))
+    setFan("manual", math.clamp(math.floor(tonumber(cmd.value) or manualStartPercent()), 0, 100))
   elseif cmd.action == "set_tdp" then
     setTdp(cmd.value)
   elseif cmd.action == "set_caffeine" and type(cmd.enabled) == "boolean" then
-    setCaffeine(cmd.enabled)
+    setCaffeine(cmd.enabled, cmd.showOsd == true)
   end
 end)
 
-publishTdp()
-poll()
+-- ── Edge-triggered streams ───────────────────────────────────────────────────
 
--- Everything below is edge-triggered, so poll_interval is only a safety net
--- for machines without upower. Each stream is a
--- long-lived subscription that stays completely silent until something it
--- cares about actually moves.
---
--- All four merely say "something moved" and let poll() re-read the state:
--- none of them feeds its payload into the icon. Keeping every read in one
--- place is what lets poll() apply the upower-or-sysfs choice consistently
--- (see percentCommand) instead of each stream introducing its own source.
--- The streams only decide *when* to read. A duplicate line costs nothing
--- either — poll() is a no-op once the icon is current.
-
--- `busctl wait` subscribes with an ordinary match rule, so unlike
--- `busctl monitor` (and dbus-monitor) it doesn't need the root-only
--- BecomeMonitor call and works fine from a user session.
--- --limit-messages=infinity turns the one-shot wait into a stream, and
--- --json=short makes each signal one decodable line rather than the
--- pretty-printed GVariant text gdbus produces:
---   {"type":"sa{sv}as","data":["org.freedesktop.UPower",
---    {"OnBattery":{"type":"b","data":false}},[]]}
--- data holds PropertiesChanged's three arguments: interface, changed
--- properties, invalidated property names.
---
--- stdbuf is not optional. busctl block-buffers stdout when it isn't a tty,
--- and these signals are far too small and rare to fill a 4 KiB buffer — a
--- 75 s test run produced literally zero bytes without it.
-local function propertiesChangedStream(service, objectPath)
-  return "@stdbuf@ -oL @busctl@ --system --json=short --limit-messages=infinity wait "
-    .. service
+local function propertiesChangedStream(serviceName, objectPath)
+  return shellQuote(STDBUF_BIN)
+    .. " -oL "
+    .. shellQuote(BUSCTL_BIN)
+    .. " --system --json=short --limit-messages=infinity wait "
+    .. shellQuote(serviceName)
     .. " "
-    .. objectPath
+    .. shellQuote(objectPath)
     .. " org.freedesktop.DBus.Properties PropertiesChanged"
 end
 
--- Re-poll whenever `property` shows up in a PropertiesChanged payload from
--- `objectPath`. Filtering on the property name is the whole point of taking
--- JSON rather than gdbus's text: upower's *device* objects emit roughly two
--- signals a minute of pure telemetry (UpdateTime, Voltage, EnergyRate,
--- Energy), so an unfiltered subscription there would trigger poll() more
--- often than the old 15 s timer did.
-local function watchProperty(service, objectPath, property, onChanged)
-  noctalia.runStream(propertiesChangedStream(service, objectPath), function(line)
+local function watchProperties(serviceName, objectPath, properties, onChanged)
+  noctalia.runStream(propertiesChangedStream(serviceName, objectPath), function(line)
+    if suspended then
+      return
+    end
     local ok, decoded = pcall(noctalia.json.decode, line)
     if not ok or type(decoded) ~= "table" or type(decoded.data) ~= "table" then
-      -- Unrecognized shape: poll anyway rather than risk missing an edge.
       poll()
       return
     end
     local changed = decoded.data[2]
-    if type(changed) == "table" and changed[property] ~= nil then
-      if onChanged then
-        onChanged()
+    if type(changed) ~= "table" then
+      return
+    end
+    for _, property in ipairs(properties) do
+      if changed[property] ~= nil then
+        if onChanged then
+          onChanged()
+        end
+        poll()
+        return
       end
-      poll()
     end
   end)
 end
 
--- Plug/unplug. upower's daemon-level OnBattery is the same aggregate
--- AC_ONLINE_CMD reads, and the daemon object carries nothing else we'd
--- confuse it with (only LidIsClosed).
-watchProperty("org.freedesktop.UPower", "/org/freedesktop/UPower", "OnBattery")
-
--- Charge level. upower mangles the kernel's name into its object path, but
--- only for characters that aren't path-safe — a plain "BAT0"/"BATT" passes
--- through untouched. Read once at startup rather than per signal: the
--- battery device can't be swapped without a reboot anyway.
-watchProperty(
+-- Noctalia runs at most 4 streams per entry and silently refuses more, so do
+-- not add a fifth here.
+watchProperties("org.freedesktop.UPower", "/org/freedesktop/UPower", { "OnBattery" })
+watchProperties(
   "org.freedesktop.UPower",
   "/org/freedesktop/UPower/devices/battery_" .. settings().device,
-  "Percentage"
+  { "Percentage", "State" }
 )
-
-
--- Battery Saver. power-profiles-daemon still owns the old net.hadess name
--- here; on a build that only exposes org.freedesktop.UPower.PowerProfiles
--- this stream simply never fires and poll_interval picks the change up.
-watchProperty(
+watchProperties(
   "net.hadess.PowerProfiles",
   "/net/hadess/PowerProfiles",
-  "ActiveProfile",
-  refreshTdp
+  { "ActiveProfile" },
+  scheduleTdpRefresh
 )
+watchProperties("org.freedesktop.login1", "/org/freedesktop/login1", { "BlockInhibited", "NCurrentInhibitors" })
 
--- Logind inhibitor changes (e.g. Noctalia Caffeine toggled via CLI, panel, or other tools).
-watchProperty("org.freedesktop.login1", "/org/freedesktop/login1", "BlockInhibited")
-watchProperty("org.freedesktop.login1", "/org/freedesktop/login1", "NCurrentInhibitors")
-
--- The no-upower path: without the daemon none of the D-Bus streams above
--- ever fire, and the kernel's own power_supply uevents (emitted for both the
--- AC and battery devices on a plug/unplug) still give the same edge.
-noctalia.runStream("@udevadm@ monitor --udev --subsystem-match=power_supply", function(line)
-  poll()
-end)
+-- ── Lifecycle callbacks ──────────────────────────────────────────────────────
 
 function update()
-  -- advanceAnim() returns false both when nothing is pending and right
-  -- after it renders the pulse's last (real-color) frame — either way
-  -- normal polling should resume. When it returns true it has already set
-  -- the interval for the next frame itself (see advanceAnim), so this must
-  -- not stomp that with a fixed interval of its own.
+  if suspended then
+    return
+  end
+  if tdpRefreshDueAt ~= nil and noctalia.nowMs() >= tdpRefreshDueAt then
+    tdpRefreshDueAt = nil
+    readTdp(true)
+  end
   if advanceAnim() then
     return
   end
+  if tdpRefreshDueAt ~= nil then
+    noctalia.setUpdateInterval(250)
+    return
+  end
+  noctalia.setUpdateInterval(settings().pollMs)
+  poll()
+end
+
+function onConfigChanged()
+  pollGen += 1
+  pollInFlight = false
+  pollQueued = false
+  lastKey = ""
+  fanDetected = false
+
+  local minimum, maximum = tdpRange()
+  state.tdp.minWatts = minimum
+  state.tdp.maxWatts = maximum
+  state.tdp.watts = math.clamp(state.tdp.watts, minimum, maximum)
+  if noctalia.getConfig("show_tdp_controls") ~= true then
+    state.tdp.available = false
+    tdpReadDone = false
+  else
+    tdpReadDone = false
+  end
+
+  noctalia.setUpdateInterval(settings().pollMs)
+  poll()
+end
+
+function onSuspend()
+  suspended = true
+  pendingAnim = nil
+  tdpRefreshDueAt = nil
+end
+
+function onResume()
+  suspended = false
+  pollGen += 1
+  pollInFlight = false
+  pollQueued = false
+  lastCharging = nil
   noctalia.setUpdateInterval(settings().pollMs)
   poll()
 end
@@ -1376,3 +1785,5 @@ function onIpc(event)
 end
 
 noctalia.setUpdateInterval(settings().pollMs)
+publishState()
+poll()

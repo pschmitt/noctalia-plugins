@@ -10,7 +10,7 @@
     },
     "password_file": {
       "label": "Password file",
-      "description": "Path to a file containing the obs-websocket password, read at request time. Leave empty for an unauthenticated connection."
+      "description": "Path to a file containing the obs-websocket password, cached asynchronously in memory. Leave empty for an unauthenticated connection."
     },
     "obs_cli_path": {
       "label": "obs-cli path",
@@ -26,7 +26,7 @@
     },
     "refresh_interval": {
       "label": "Refresh interval (seconds)",
-      "description": "How often to poll OBS for scene, recording, streaming, and virtual camera status, and refresh the panel preview."
+      "description": "How often to poll OBS for scene, recording, streaming, and virtual camera status, and refresh the panel preview while open."
     },
     "bar_display_mode": {
       "label": "Bar display",
@@ -61,27 +61,22 @@
     },
     "animations_enabled": {
       "label": "Enable animations",
-      "description": "Blink the REC indicator while recording."
+      "description": "Blink the REC indicator while recording and animate pending states in the panel."
     },
     "action_left_click": {
-      "label": "Left click",
-      "description": "Action for a left click on the bar widget."
+      "label": "Left click"
     },
     "action_right_click": {
-      "label": "Right click",
-      "description": "Action for a right click on the bar widget."
+      "label": "Right click"
     },
     "action_middle_click": {
-      "label": "Middle click",
-      "description": "Action for a middle click on the bar widget."
+      "label": "Middle click"
     },
     "action_scroll_up": {
-      "label": "Scroll up",
-      "description": "Action for scrolling up on the bar widget."
+      "label": "Scroll up"
     },
     "action_scroll_down": {
-      "label": "Scroll down",
-      "description": "Action for scrolling down on the bar widget."
+      "label": "Scroll down"
     },
     "action": {
       "description": "Action for this bar widget interaction.",
@@ -156,7 +151,6 @@
     "connected": "Connected",
     "refresh": "Refresh",
     "settings": "Plugin settings",
-    "scenes": "Scenes",
     "no_scenes": "No scenes found.",
     "screenshot_tooltip": "Click to refresh preview",
     "custom_buttons": "Quick actions",
@@ -165,12 +159,16 @@
     "virtualcam": "Toggle virtual camera",
     "mic": "Toggle microphone mute",
     "not_reachable": "OBS Studio isn't running",
-    "start_obs": "Start OBS Studio"
+    "start_obs": "Start OBS Studio",
+    "starting_obs": "Starting…"
   },
   "notify": {
     "action_failed_title": "OBS Studio action failed",
     "launch_failed_title": "Failed to start OBS Studio",
     "mic_input_missing_title": "Microphone input is not configured",
-    "mic_input_missing_message": "Set the OBS input name in the plugin settings to enable microphone mute."
+    "mic_input_missing_message": "Set the OBS input name in the plugin settings to enable microphone mute.",
+    "recording_saved_title": "Recording saved",
+    "open": "Open",
+    "reveal": "Show in folder"
   }
 }

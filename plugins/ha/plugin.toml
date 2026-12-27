@@ -1,7 +1,7 @@
 id = "pschmitt/ha"
 name = "Home Assistant"
 version = "0.14.0"
-plugin_api = 42
+plugin_api = 63
 author = "pschmitt"
 license = "GPL-3.0-only"
 icon = "smart-home"

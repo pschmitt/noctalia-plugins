@@ -1,4 +1,5 @@
--- State colors shared by the bar and detail panel.
+--!nonstrict
+-- State colors shared by the bar, desktop widget, and detail panel.
 
 local DEFAULTS = {
   idle = "primary",
@@ -8,12 +9,32 @@ local DEFAULTS = {
   offline = "error",
   unauthorized = "error",
   error = "error",
-  unconfigured = "outline",
-  disabled = "outline",
+  unconfigured = "outline_variant",
+  disabled = "outline_variant",
+}
+
+-- Whitelist of states that actually have a declared `<state>_color` setting in
+-- plugin.toml; reading an undeclared config key logs a warning per read.
+local CONFIG_KEYS = {
+  idle = "idle_color",
+  syncing = "syncing_color",
+  paused = "paused_color",
+  disconnected = "disconnected_color",
+  offline = "offline_color",
+  unauthorized = "unauthorized_color",
+  error = "error_color",
+  unconfigured = "unconfigured_color",
 }
 
 local function get(state)
-  return noctalia.getConfig(`{state}_color`) or DEFAULTS[state] or "outline"
+  local key = CONFIG_KEYS[state]
+  if key ~= nil then
+    local configured = noctalia.getConfig(key)
+    if configured ~= nil and configured ~= "" then
+      return configured
+    end
+  end
+  return DEFAULTS[state] or "outline_variant"
 end
 
 return {

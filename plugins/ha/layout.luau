@@ -56,7 +56,10 @@ local function positionList(value)
       position = math.max(0, math.min(100, math.floor(position + 0.5)))
       local duplicate = false
       for _, existing in ipairs(result) do
-        if existing == position then duplicate = true break end
+        if existing == position then
+          duplicate = true
+          break
+        end
       end
       if not duplicate then result[#result + 1] = position end
     end
@@ -195,6 +198,7 @@ function M.parse(text)
       elseif mode == "entities" and entityEntry and subsection == "panel_controls" and indent == 6 then
         local inline = content:match("^%-%s*(.*)$")
         if inline then
+          panelControlEntry = nil
           local control = {}
           local key, value = inline:match("^([%w_]+):%s*(.*)$")
           if key then
@@ -246,8 +250,9 @@ function M.parse(text)
           setField(section, key, scalar(value))
         end
       elseif mode == "sections" and section
-        and (subsection == "entities" or subsection == "section_entity_bar_actions"
-          or subsection == "section_entity_panel_controls") and indent == 6 then
+        and (subsection == "entities" or subsection == "section_entity_when"
+          or subsection == "section_entity_bar_actions" or subsection == "section_entity_panel_controls")
+        and indent == 6 then
         local value = content:match("^%-%s+(.+)$")
         local id = value and (value:match("^entity_id:%s*(.+)$") or value:match("^id:%s*(.+)$"))
         if id then
@@ -260,19 +265,39 @@ function M.parse(text)
           subsection = "entities"
         else
           sectionEntityEntry = nil
+          panelControlEntry = nil
+          subsection = "entities"
           addUnique(section.entities, value and scalar(value) or nil)
         end
-      elseif mode == "sections" and section and sectionEntityEntry and subsection == "entities" and indent == 8 then
+      elseif mode == "sections" and section and sectionEntityEntry
+        and (subsection == "entities" or subsection == "section_entity_when"
+          or subsection == "section_entity_bar_actions" or subsection == "section_entity_panel_controls")
+        and indent == 8 then
         local key, value = content:match("^([%w_]+):%s*(.*)$")
-        if key == "remote" then
+        if key == "conditions" or key == "if" then
+          sectionEntityEntry.when = {}
+          result.entity_conditions[sectionEntityEntry.id] = sectionEntityEntry.when
+          subsection = "section_entity_when"
+        elseif key == "state_attr" then
+          subsection = "entities"
+          local attr = scalar(value)
+          if type(attr) == "string" and attr ~= "" then result.state_attributes[sectionEntityEntry.id] = attr end
+        elseif key == "state_template" then
+          subsection = "entities"
+          local template = scalar(value)
+          if type(template) == "string" and template ~= "" then result.state_templates[sectionEntityEntry.id] = template end
+        elseif key == "remote" then
+          subsection = "entities"
           local remote = scalar(value)
           if type(remote) == "string" and remote ~= "" then result.entity_remotes[sectionEntityEntry.id] = remote end
-        elseif key == "bar_target" and scalar(value) == true then
-          result.bar_target = sectionEntityEntry.id
+        elseif key == "bar_target" then
+          subsection = "entities"
+          if scalar(value) == true then result.bar_target = sectionEntityEntry.id end
         elseif key == "bar_actions" then
           subsection = "section_entity_bar_actions"
         elseif key == "panel_controls" or key == "controls" then
           subsection = "section_entity_panel_controls"
+          panelControlEntry = nil
           local controls = panelControlList(value)
           if controls then
             result.panel_controls[sectionEntityEntry.id] = controls
@@ -280,8 +305,17 @@ function M.parse(text)
             result.panel_controls[sectionEntityEntry.id] = {}
           end
         elseif key == "favorite_positions" or key == "cover_positions" then
+          subsection = "entities"
           local positions = positionList(value)
           if positions then result.favorite_positions[sectionEntityEntry.id] = positions end
+        end
+      elseif mode == "sections" and section and sectionEntityEntry
+        and subsection == "section_entity_when" and indent == 10 then
+        local key, value = content:match("^([%w_]+):%s*(.*)$")
+        if key == "entity" or key == "state" or key == "not" or key == "for" then
+          sectionEntityEntry.when = sectionEntityEntry.when or {}
+          result.entity_conditions[sectionEntityEntry.id] = sectionEntityEntry.when
+          sectionEntityEntry.when[key] = scalar(value)
         end
       elseif mode == "sections" and section and sectionEntityEntry
         and subsection == "section_entity_bar_actions" and indent == 10 then
@@ -294,6 +328,7 @@ function M.parse(text)
         and subsection == "section_entity_panel_controls" and indent == 10 then
         local inline = content:match("^%-%s*(.*)$")
         if inline then
+          panelControlEntry = nil
           local control = {}
           local key, value = inline:match("^([%w_]+):%s*(.*)$")
           if key then
@@ -338,6 +373,7 @@ function M.parse(text)
         and subsection == "domain_panel_controls" and indent == 6 then
         local inline = content:match("^%-%s*(.*)$")
         if inline then
+          panelControlEntry = nil
           local control = {}
           local key, value = inline:match("^([%w_]+):%s*(.*)$")
           if key then
@@ -379,7 +415,7 @@ function M.parse(text)
             if type(id) == "string" and id ~= "" then
               barItem = { entity_id = id, widget = "text", color = nil, position = "top_right" }
               result.bar_items[#result.bar_items + 1] = barItem
-              result.entity_conditions[id] = barItem.conditions or {}
+              subsection = nil
             end
           end
         end
@@ -449,7 +485,6 @@ function M.parse(text)
         local key, value = content:match("^([%w_]+):%s*(.*)$")
         if key == "conditions" or key == "if" then
           barItem.conditions = {}
-          result.entity_conditions[barItem.entity_id] = barItem.conditions
           subsection = "bar_when"
         elseif key == "state_template" then
           local template = scalar(value)
@@ -493,17 +528,9 @@ function M.parse(text)
         local key = content:match("^([%w_]+):%s*$")
         if key == "customize" then subsection = "customize" end
       elseif mode == "homeassistant" and subsection == "customize" and indent == 4 then
-        local key, value = content:match("^([^:]+):%s*(.*)$")
+        local key = content:match("^([^:]+):%s*")
         if key then
           labelEntity = trim(key)
-          if value ~= "" then
-            local label = scalar(value)
-            if key == "friendly_name" then
-              if type(label) == "string" and label ~= "" then result.labels[labelEntity] = label end
-            elseif key == "icon" then
-              if type(label) == "string" and label ~= "" then result.icons[labelEntity] = label end
-            end
-          end
         end
       elseif mode == "homeassistant" and subsection == "customize" and labelEntity and indent == 6 then
         local key, value = content:match("^([%w_]+):%s*(.*)$")
@@ -530,6 +557,11 @@ function M.parse(text)
   for entityId, condition in pairs(result.entity_conditions) do
     if type(condition) ~= "table" or condition.entity == nil or condition.state == nil then
       result.entity_conditions[entityId] = nil
+    end
+  end
+  for _, item in ipairs(result.bar_items) do
+    if type(item.conditions) ~= "table" or item.conditions.entity == nil or item.conditions.state == nil then
+      item.conditions = nil
     end
   end
   return result
@@ -652,7 +684,7 @@ function M.serialize(layout)
       if item.icon then lines[#lines + 1] = "    icon: " .. quote(item.icon) end
       if item.color then lines[#lines + 1] = "    color: " .. quote(item.color) end
       if item.position then lines[#lines + 1] = "    position: " .. quote(item.position) end
-      local condition = item.conditions or (layout.entity_conditions or {})[item.entity_id]
+      local condition = item.conditions
       if condition and condition.entity and condition.state ~= nil then
         lines[#lines + 1] = "    conditions:"
         lines[#lines + 1] = "      entity: " .. quote(condition.entity)

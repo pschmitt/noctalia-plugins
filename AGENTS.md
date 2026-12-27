@@ -35,10 +35,9 @@ line is the canary: check for it after every change (see Verification).
   handler.
 - **Synchronous file I/O is main-thread I/O.** `noctalia.readFile`,
   `writeFile` and `fileExists` stall when the disk is busy (a loaded machine
-  made a token `readFile` cross the budget). Do not call them per request or
-  per render. Read once, cache with a TTL or until a setting changes (see
-  `readSecret` in `ha/service.luau`, the palette caches, the syncthing
-  `config.xml` cache).
+  made a token `readFile` cross the budget). Prefer `noctalia.readFileAsync`
+  (API 23) and never call sync file I/O per request or per render. Read once,
+  cache in memory with a TTL or until a setting changes.
 - **No big decode or per-line loops in callbacks.** Do not `json.decode`
   tens of kilobytes or trim every line of a long output inside a callback. Ask
   the tool for just the number (`timew summary` total instead of decoding
@@ -46,6 +45,11 @@ line is the canary: check for it after every change (see Verification).
 - **Publish once.** `noctalia.state.set` runs every watcher (bar, panel)
   synchronously inside the callback that made it, and that time is charged to
   that callback. Collect partial results and publish a single time per refresh.
+- **Mind the per-entry limits.** Noctalia allows 4 `readFileAsync`, 8
+  `runAsync` with a callback and 4 `runStream` per plugin entry. Beyond that
+  the call returns false and the callback never runs, which leaves an in-flight
+  flag set forever. Go through the `limitAsync` queue at the top of the
+  services instead of calling them directly.
 - **Prefer plain string searches** (`find(s, 1, true)`) over patterns on large
   inputs.
 - **Poll sparingly.** Slow data gets a slow interval; do not refresh on every
@@ -69,11 +73,13 @@ line is the canary: check for it after every change (see Verification).
   selection) and keep a pending state until the service's state confirms it.
   Always add a timeout fallback (a few seconds, longer for slow operations such
   as `powerprofilesctl`) so a failed command cannot leave the UI stuck.
-- **Show work in flight.** The convention here is a cycling hourglass glyph
+- **Show work in flight.** For rotating work-in-flight icons, rotate a
+  `ui.glyph` directly using paint-only `rotation` (API 52) or pass a rotated
+  `ui.glyph` node to `ui.button`/`ui.segmented` `glyph` (API 63), stepped on
+  the frame tick; alternatively use a cycling hourglass glyph
   (`hourglass-empty`, `hourglass-low`, `hourglass-high`, `hourglass`, stepped
-  every ~200 ms on the frame tick) on the button that was clicked, with the
-  button disabled and a verb label ("Starting…"). Glyphs cannot be rotated; for
-  a real spin use a prepared PNG frame set (see timewarrior's sync spinner).
+  every ~200 ms) with the button disabled and a verb label ("Starting…").
+  Prefer native `ui.glyph` rotation over prepared PNG frame sets.
 - **Respect `animations_enabled`.** Every plugin that animates declares the
   setting (default true) with translations, and falls back to static icons
   when it is off. Reading an undeclared setting logs a warning per read.
@@ -104,6 +110,10 @@ Static checks are the floor, not the finish:
   only acceptable errors are Noctalia's own globals (`noctalia`, `ui`, `panel`,
   `barWidget`).
 - `nix flake check`.
+- `nix run .#screenshots` (`--only <plugin>` for one) renders every bar widget
+  and panel headlessly with mocked data and reports what Noctalia logged. Look
+  at the images. Run it after visual changes and commit the new screenshots;
+  never commit screenshots of a real desktop.
 - Deploy and look at it. Static checks cannot tell you whether a popup renders,
   animates or stalls.
 

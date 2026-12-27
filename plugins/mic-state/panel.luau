@@ -1,19 +1,48 @@
+--!nonstrict
 -- A compact audio control surface for the real voice path: physical capture
 -- source -> RNNoise -> meeting_source. The meeting mix is intentionally not
 -- presented as an input device because it also carries soundboard audio.
 
-local state = noctalia.state.get("mic_state") or { known = false, muted = false, volume = 100, sources = {}, activeSource = "" }
+local STATE_KEY = "mic_state"
+local COMMAND_KEY = "mic_state.command"
+local ACTION_KEY = "mic_state.action"
+
+local METER_EPSILON = 0.005
+local WAVEFORM_SAMPLES = 28
+local SWITCH_TIMEOUT_MS = 5000
+local SPIN_STEP_MS = 50
+local SPIN_DEG_STEP = 30
+
+local state = noctalia.state.get(STATE_KEY) or { known = false, muted = false, volume = 100, sources = {}, activeSource = "", error = "" }
 local previewVolume = nil
 local lastObservedVolume = tonumber(state.volume)
 local meterLevels = {}
+local meterHistory = {}
+local historyNonZero = false
 local meterSource = nil
 local meterLease = nil
 local meterSerial = 0
 local panelOpen = false
 local commandSerial = 0
-local volumeRowHovered = false
-local previousPopupScrollOffset = nil
-local popupScrollRemainder = 0
+local pendingSource = nil -- { name = string, since = ms, requestId = string }
+local busyRotation = 0
+local busyElapsedMs = 0
+
+local render
+
+local function resetHistory()
+  meterHistory = {}
+  for i = 1, WAVEFORM_SAMPLES do
+    meterHistory[i] = 0
+  end
+  historyNonZero = false
+end
+
+resetHistory()
+
+local function animationsEnabled()
+  return noctalia.getConfig("animations_enabled") ~= false
+end
 
 local function maxVolume()
   return noctalia.getConfig("allow_volume_boost") == true and 150 or 100
@@ -21,15 +50,19 @@ end
 
 local function command(action, extra)
   commandSerial += 1
+  local requestId = tostring(noctalia.nowMs()) .. "-" .. tostring(commandSerial)
   local payload = extra or {}
   payload.action = action
-  payload.requestId = tostring(noctalia.nowMs()) .. "-" .. tostring(commandSerial)
-  noctalia.state.set("mic_state.command", payload)
+  payload.requestId = requestId
+  noctalia.state.set(COMMAND_KEY, payload)
+  return requestId
 end
 
 local function sourceName(name)
   for _, source in ipairs(state.sources or {}) do
-    if source.name == name then return source.description end
+    if source.name == name then
+      return source.description
+    end
   end
   return "No active hardware input"
 end
@@ -38,42 +71,128 @@ local function shellQuote(value)
   return "'" .. tostring(value):gsub("'", "'\\''") .. "'"
 end
 
+local function busyGlyph()
+  if animationsEnabled() then
+    return ui.glyph({ name = "loader-2", rotation = busyRotation })
+  end
+  return "hourglass"
+end
+
+local function syncTickers()
+  local busy = panelOpen and pendingSource ~= nil
+  local animated = animationsEnabled()
+  panel.setNeedsFrameTick(busy and animated)
+  panel.setWantsSecondTicks(busy and not animated)
+end
+
 local function stopMeter()
-  if meterLease then noctalia.removeFile(meterLease) end
+  if meterLease then
+    noctalia.removeFile(meterLease)
+  end
   meterLease = nil
   meterSource = nil
   meterLevels = {}
+  resetHistory()
 end
 
 local function startMeter()
   local source = state.activeSource or ""
-  if not panelOpen or meterSource == source then return end
+  if not panelOpen then
+    return
+  end
+  if source == "" then
+    stopMeter()
+    return
+  end
+  if meterSource == source and meterLease ~= nil then
+    return
+  end
   stopMeter()
-  if source == "" then return end
   local dataDir = noctalia.pluginDataDir()
-  if not dataDir then return end
+  if not dataDir then
+    return
+  end
   meterSerial += 1
   local lease = dataDir .. "/voice-meter-" .. tostring(noctalia.nowMs()) .. "-" .. tostring(meterSerial)
-  if not noctalia.writeFile(lease, "") then return end
+  if not noctalia.writeFile(lease, "") then
+    return
+  end
   meterLease = lease
   meterSource = source
   local pluginDir = noctalia.pluginDir()
-  if not pluginDir then stopMeter(); return end
-  local command = shellQuote(pluginDir .. "/noctalia-mic-meter") .. " " .. shellQuote(source) .. " " .. shellQuote(lease)
-  if not noctalia.runStream(command, function(line)
-    if panelOpen and meterLease == lease then
-      local value = tonumber(line)
-      if value then
-        -- Fast attack, slow release: the bar jumps up with the voice and eases
-        -- back down instead of snapping between ~15 Hz peak readings.
-        local previous = meterLevels[source] or 0
-        local peak = math.clamp(value, 0, 1)
-        meterLevels[source] = peak >= previous and peak or previous * 0.7 + peak * 0.3
-        render()
+  if not pluginDir then
+    stopMeter()
+    return
+  end
+  local cmd = shellQuote(pluginDir .. "/noctalia-mic-meter") .. " " .. shellQuote(source) .. " " .. shellQuote(lease)
+  if not noctalia.runStream(cmd, function(line)
+    if not panelOpen or meterLease ~= lease then
+      return
+    end
+    local value = tonumber(line)
+    if not value then
+      return
+    end
+    -- Fast attack, slow release: the meter jumps up with speech and eases
+    -- back down smoothly. Skip re-renders when silent and unchanged.
+    local previous = meterLevels[source] or 0
+    local peak = math.clamp(value, 0, 1)
+    local nextLevel = peak >= previous and peak or previous * 0.7 + peak * 0.3
+    if nextLevel < METER_EPSILON then
+      nextLevel = 0
+    end
+    if nextLevel == 0 and previous == 0 and not historyNonZero then
+      return
+    end
+    local levelChanged = math.abs(nextLevel - previous) >= METER_EPSILON
+    meterLevels[source] = nextLevel
+    table.remove(meterHistory, 1)
+    meterHistory[WAVEFORM_SAMPLES] = nextLevel
+    local anyNonZero = false
+    for i = 1, WAVEFORM_SAMPLES do
+      if meterHistory[i] > 0 then
+        anyNonZero = true
+        break
       end
+    end
+    local tailShifted = historyNonZero or anyNonZero
+    historyNonZero = anyNonZero
+    if levelChanged or tailShifted then
+      render()
     end
   end) then
     stopMeter()
+  end
+end
+
+local function selectSource(name)
+  if pendingSource ~= nil then
+    return
+  end
+  local requestId = command("set_capture_source", { name = name })
+  pendingSource = { name = name, since = noctalia.nowMs(), requestId = requestId }
+  busyElapsedMs = 0
+  render()
+end
+
+local function openDeviceMenu(source)
+  panel.openContextMenu({
+    items = {
+      { kind = "header", label = source.description },
+      { id = "use", label = "Use as RNNoise input", enabled = source.name ~= state.activeSource and pendingSource == nil },
+      { kind = "separator" },
+      { id = "reset", label = "Reset to automatic selection", enabled = pendingSource == nil },
+    },
+    onActivate = "onDeviceMenuAction",
+    context = source.name,
+  })
+end
+
+function onDeviceMenuAction(actionId, targetSource)
+  if actionId == "use" and type(targetSource) == "string" and targetSource ~= "" then
+    selectSource(targetSource)
+  elseif actionId == "reset" then
+    command("reset_capture_source")
   end
 end
 
@@ -91,7 +210,9 @@ local function header()
         justify = "center",
         tooltip = state.muted and "Unmute microphone" or "Mute microphone",
         onClick = function()
-          if state.known then command("toggle_mute") end
+          if state.known then
+            command("toggle_mute")
+          end
         end,
       }, {
         ui.glyph({
@@ -120,11 +241,29 @@ local function header()
   })
 end
 
+local function errorBanner()
+  local message = type(state.error) == "string" and state.error or ""
+  if message == "" then
+    return nil
+  end
+  return ui.row({
+    align = "center",
+    gap = 8,
+    padding = 10,
+    radius = 10,
+    fill = "error/0.14",
+  }, {
+    ui.glyph({ name = "alert-circle", size = 15, color = "error" }),
+    ui.label({ text = message, fontSize = 11, color = "error", flexGrow = 1, maxLines = 2 }),
+  })
+end
+
 local function voiceCard()
   local maximum = maxVolume()
   local volume = math.clamp(math.floor(tonumber(previewVolume or state.volume) or 0), 0, maximum)
   local boosted = volume > 100
   local label = state.muted and "Muted" or "Live input"
+  local accent = state.muted and "error" or "primary"
   local volumeReadout = {}
   if boosted then
     volumeReadout[#volumeReadout + 1] = ui.label({
@@ -143,16 +282,12 @@ local function voiceCard()
   return ui.column({ fill = "surface_container", radius = 14, padding = 12, gap = 10 }, {
     ui.row({ align = "center", justify = "space_between" }, {
       ui.row({ align = "center", gap = 7 }, {
-        ui.glyph({ name = "activity", size = 16, color = state.muted and "error" or "primary" }),
+        ui.glyph({ name = "activity", size = 16, color = accent }),
         ui.label({ text = "Voice input", fontSize = 13, fontWeight = "semibold" }),
       }),
       ui.label({ text = label, fontSize = 11, color = state.muted and "error" or "on_surface_variant" }),
     }),
-    ui.row({ align = "center", gap = 8, onHover = function(hovered)
-      volumeRowHovered = hovered == "true"
-      previousPopupScrollOffset = nil
-      popupScrollRemainder = 0
-    end }, {
+    ui.row({ align = "center", gap = 8 }, {
       ui.glyph({ name = "volume-2", size = 15, color = boosted and "tertiary" or "on_surface_variant" }),
       ui.slider({
         min = 0,
@@ -178,11 +313,18 @@ local function voiceCard()
       ui.progress({
         progress = meterLevels[state.activeSource] or 0,
         height = 5,
-        fill = state.muted and "error" or "primary",
+        fill = accent,
         track = "on_surface/0.14",
         radius = 5,
         flexGrow = 1,
       }),
+    }),
+    ui.graph({
+      values = meterHistory,
+      color = accent,
+      lineWidth = 1.5,
+      fillOpacity = 0.2,
+      height = 28,
     }),
     ui.label({ text = sourceName(state.activeSource), fontSize = 11, color = "on_surface_variant", maxLines = 1 }),
   })
@@ -190,21 +332,46 @@ end
 
 local function deviceCard()
   local rows = {}
+  local anyPending = pendingSource ~= nil
   for _, source in ipairs(state.sources or {}) do
+    local isPending = pendingSource ~= nil and pendingSource.name == source.name
     local selected = source.name == state.activeSource
-    rows[#rows + 1] = ui.row({ align = "center", gap = 9, padding = 9, fill = selected and "primary/0.10" or "surface_container", radius = 10 }, {
-      ui.glyph({ name = "microphone", size = 16, color = selected and "primary" or "on_surface_variant" }),
+    local highlighted = isPending or (selected and not anyPending)
+    rows[#rows + 1] = ui.row({
+      key = "source-" .. source.name,
+      align = "center",
+      gap = 9,
+      padding = 9,
+      fill = highlighted and "primary/0.10" or "surface_container",
+      radius = 10,
+    }, {
+      ui.glyph({ name = "microphone", size = 16, color = highlighted and "primary" or "on_surface_variant" }),
       ui.column({ gap = 2, flexGrow = 1 }, {
-        ui.label({ text = source.description, fontSize = 12, fontWeight = selected and "semibold" or "normal", maxLines = 1 }),
+        ui.label({ text = source.description, fontSize = 12, fontWeight = highlighted and "semibold" or "normal", maxLines = 1 }),
         ui.row({ align = "center", gap = 6 }, {
-          ui.label({ text = selected and "Feeding RNNoise" or "Hardware input", fontSize = 10, color = "on_surface_variant" }),
+          ui.label({
+            text = isPending and "Switching…" or (selected and "Feeding RNNoise" or "Hardware input"),
+            fontSize = 10,
+            color = "on_surface_variant",
+          }),
         }),
       }),
-      selected and ui.glyph({ name = "check", size = 16, color = "primary" }) or ui.button({
-        text = "Use",
-        variant = "outline",
+      selected and not isPending and ui.button({
+        glyph = "check",
+        variant = "ghost",
         controlSize = "sm",
-        onClick = function() command("set_capture_source", { name = source.name }) end,
+        tooltip = "Active input (right-click for options)",
+        onClick = function() end,
+        onRightClick = function() openDeviceMenu(source) end,
+      }) or ui.button({
+        text = isPending and "Switching…" or "Use",
+        glyph = isPending and busyGlyph() or nil,
+        variant = isPending and "primary" or "outline",
+        controlSize = "sm",
+        enabled = not anyPending,
+        tooltip = "Use as RNNoise input (right-click for options)",
+        onClick = function() selectSource(source.name) end,
+        onRightClick = function() openDeviceMenu(source) end,
       }),
     })
   end
@@ -225,41 +392,53 @@ local function deviceCard()
   })
 end
 
-function render()
-  panel.render(ui.scroll({ padding = 14, gap = 12, onScroll = function(offset)
-    local currentOffset = tonumber(offset)
-    if currentOffset and previousPopupScrollOffset and volumeRowHovered then
-      popupScrollRemainder += previousPopupScrollOffset - currentOffset
-      local detents = math.floor(math.abs(popupScrollRemainder) / 30)
-      if detents > 0 then
-        detents *= popupScrollRemainder > 0 and 1 or -1
-        command("change_volume", { delta = detents })
-        popupScrollRemainder -= detents * 30
-      end
-    end
-    previousPopupScrollOffset = currentOffset
-  end }, {
-    header(),
-    voiceCard(),
-    deviceCard(),
-  }))
+render = function()
+  if not panelOpen then
+    return
+  end
+  syncTickers()
+  local children = { header() }
+  local err = errorBanner()
+  if err then
+    children[#children + 1] = err
+  end
+  children[#children + 1] = voiceCard()
+  children[#children + 1] = deviceCard()
+  panel.render(ui.scroll({ padding = 14, gap = 12 }, children))
 end
 
-noctalia.state.watch("mic_state", function(value)
-  if type(value) == "table" then
-    local observedVolume = tonumber(value.volume)
-    if observedVolume ~= lastObservedVolume then
-      previewVolume = nil
-      lastObservedVolume = observedVolume
-    end
-    state = value
+noctalia.state.watch(STATE_KEY, function(value)
+  if type(value) ~= "table" then
+    return
+  end
+  local observedVolume = tonumber(value.volume)
+  if observedVolume ~= lastObservedVolume then
+    previewVolume = nil
+    lastObservedVolume = observedVolume
+  end
+  state = value
+  if pendingSource and state.activeSource == pendingSource.name then
+    pendingSource = nil
+  end
+  if panelOpen then
     startMeter()
+    render()
+  end
+end)
+
+noctalia.state.watch(ACTION_KEY, function(value)
+  if type(value) ~= "table" or not pendingSource then
+    return
+  end
+  if value.requestId == pendingSource.requestId and not value.ok then
+    pendingSource = nil
     render()
   end
 end)
 
 function onOpen()
   panelOpen = true
+  state = noctalia.state.get(STATE_KEY) or state
   command("refresh")
   startMeter()
   render()
@@ -267,12 +446,46 @@ end
 
 function onClose()
   panelOpen = false
+  pendingSource = nil
+  panel.setNeedsFrameTick(false)
+  panel.setWantsSecondTicks(false)
   stopMeter()
-  render()
+end
+
+function onExit()
+  panelOpen = false
+  stopMeter()
 end
 
 function onConfigChanged()
   render()
 end
 
-render()
+function update()
+  if not panelOpen or not pendingSource then
+    panel.setWantsSecondTicks(false)
+    return
+  end
+  if noctalia.nowMs() - pendingSource.since >= SWITCH_TIMEOUT_MS then
+    pendingSource = nil
+    render()
+  end
+end
+
+function onFrameTick(deltaMs)
+  if not panelOpen or not pendingSource or not animationsEnabled() then
+    syncTickers()
+    return
+  end
+  if noctalia.nowMs() - pendingSource.since >= SWITCH_TIMEOUT_MS then
+    pendingSource = nil
+    render()
+    return
+  end
+  busyElapsedMs += tonumber(deltaMs) or SPIN_STEP_MS
+  if busyElapsedMs >= SPIN_STEP_MS then
+    busyElapsedMs = busyElapsedMs % SPIN_STEP_MS
+    busyRotation = (busyRotation + SPIN_DEG_STEP) % 360
+    render()
+  end
+end

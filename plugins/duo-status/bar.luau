@@ -2,13 +2,13 @@
 -- Duo Status bar widget:
 -- Displays the iPhone Duo status badge in the bar, with tooltips and click-to-open panel.
 
-local iconPath = noctalia.state.get("duo_status.icon_path")
-local state = noctalia.state.get("duo_status.state")
+local STATE_KEY = "duo_status.state"
+local state = noctalia.state.get(STATE_KEY)
 
 local function updateTooltip()
   if not state then
     barWidget.setTooltip({
-      { key = "Duo Status", value = "Initializing..." }
+      { key = noctalia.tr("panel.title"), value = noctalia.tr("tooltip.initializing") },
     })
     return
   end
@@ -16,36 +16,49 @@ local function updateTooltip()
   local bat = state.battery or {}
   local net = state.network or {}
 
-  local batText = string.format("%d%% (%s)", bat.percent or 0, bat.status or "Discharging")
+  local statusLabel = bat.status or noctalia.tr("panel.discharging")
+  if bat.charging then
+    statusLabel = noctalia.tr("panel.charging")
+  elseif bat.status == "Full" or (bat.percent == 100 and not bat.charging) then
+    statusLabel = noctalia.tr("panel.full")
+  elseif bat.status == "Discharging" then
+    statusLabel = noctalia.tr("panel.discharging")
+  end
+
+  local batText = string.format("%d%% (%s)", bat.percent or 0, statusLabel)
   if bat.timeRemaining and bat.timeRemaining ~= "" then
-    batText = batText .. " • " .. bat.timeRemaining .. (bat.charging and " to full" or " left")
+    local suffix = bat.charging and noctalia.tr("panel.to_full") or noctalia.tr("panel.remaining")
+    batText = batText .. " • " .. bat.timeRemaining .. " " .. suffix
   end
   if bat.watts and bat.watts > 0 then
-    batText = batText .. string.format(" (%s%.1f W)", bat.charging and "+" or "-", bat.watts)
+    batText = batText .. string.format(" (%s%.1f W)", bat.charging and "+" or "−", bat.watts)
   end
 
   local netText
   if net.connected then
-    netText = string.format("%s (%d%%)", net.ssid or "Connected", net.signal or 0)
+    local netName = (net.ssid and net.ssid ~= "") and net.ssid
+      or (net.type == "ethernet" and noctalia.tr("panel.ethernet") or noctalia.tr("panel.connected"))
+    netText = string.format("%s (%d%%)", netName, net.signal or 0)
     if net.ip and net.ip ~= "" then
       netText = netText .. " • " .. net.ip
     end
   else
-    netText = "Disconnected"
+    netText = noctalia.tr("panel.disconnected")
   end
 
   barWidget.setTooltip({
-    { key = "Battery", value = batText },
-    { key = "Network", value = netText },
+    { key = noctalia.tr("tooltip.battery"), value = batText },
+    { key = noctalia.tr("tooltip.network"), value = netText },
   })
 end
 
 local function render()
   local size = tonumber(noctalia.getConfig("icon_size")) or 24
   local showLabel = noctalia.getConfig("show_label") == true
+  local iconPath = state and state.iconPath or nil
 
   local children = {}
-  if iconPath and noctalia.fileExists(iconPath) then
+  if type(iconPath) == "string" and iconPath ~= "" then
     children[#children + 1] = ui.image({
       path = iconPath,
       width = size,
@@ -77,26 +90,23 @@ local function render()
   updateTooltip()
 end
 
-noctalia.state.watch("duo_status.icon_path", function(path)
-  iconPath = path
-  render()
-end)
-
-noctalia.state.watch("duo_status.state", function(s)
-  state = s
-  render()
+noctalia.state.watch(STATE_KEY, function(s)
+  if type(s) == "table" then
+    state = s
+    render()
+  end
 end)
 
 function onConfigChanged()
   render()
 end
 
-render()
-
 function onClick()
   noctalia.togglePanel("pschmitt/duo-status:panel")
 end
 
 function onRightClick()
-  noctalia.toggleControlCenter("network")
+  noctalia.runAsync({ "noctalia", "msg", "panel-open", "control-center", "network" }, function(_res) end, 5000)
 end
+
+render()

@@ -2,6 +2,10 @@
   lib,
   stdenvNoCC,
   findutils,
+  iproute2,
+  networkmanager,
+  power-profiles-daemon,
+  systemd,
 }:
 
 stdenvNoCC.mkDerivation {
@@ -31,8 +35,14 @@ stdenvNoCC.mkDerivation {
     dest=$out/share/noctalia-plugins/duo-status
     mkdir -p "$dest"
 
-    cp plugin.toml README.md bar.luau panel.luau service.luau "$dest"/
+    cp plugin.toml README.md bar.luau panel.luau "$dest"/
     cp -r screenshots translations "$dest"/
+
+    substitute service.luau "$dest"/service.luau \
+      --subst-var-by nmcli ${networkmanager}/bin/nmcli \
+      --subst-var-by ip ${iproute2}/bin/ip \
+      --subst-var-by busctl ${systemd}/bin/busctl \
+      --subst-var-by powerprofilesctl ${power-profiles-daemon}/bin/powerprofilesctl
 
     cacheKey=$(basename "$out" | cut -c1-8)
     substitute svg.luau "$dest"/svg.luau \

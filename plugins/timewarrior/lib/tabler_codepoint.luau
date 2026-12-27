@@ -3,26 +3,18 @@
 -- already take) to the literal UTF-8 character its codepoint maps to, so
 -- ImageMagick can -annotate it using Noctalia's own bundled icon font.
 --
--- Regex-extracts just the one field needed straight out of the raw
--- tabler.json text instead of decoding all ~5900 entries through
--- noctalia.json: Noctalia's own Luau CPU budget has aborted json.decode on
--- comparably large data elsewhere in this plugin collection (see
--- ha-ai-usage's service.luau, on pw-dump's full graph).
+-- Reads ~480 KB tabler.json asynchronously via noctalia.readFileAsync (API 23)
+-- so main-thread callbacks never stall on disk I/O, caches the raw text and
+-- resolved characters in memory, and uses a two-phase plain-string search +
+-- tiny window match instead of json.decode on ~5900 entries.
 
 local M = {}
 
-local rawJson = nil
-local rawJsonDir = nil
+-- rawByDir[dir] = string (loaded) | false (read error) | nil (not loaded yet)
+local rawByDir = {}
+-- pendingByDir[dir] = array of callbacks waiting on an in-flight readFileAsync
+local pendingByDir = {}
 local cache = {}
-
-local function loadRaw(dir)
-  if rawJson ~= nil and rawJsonDir == dir then
-    return rawJson
-  end
-  rawJson = noctalia.readFile(dir .. "/tabler.json")
-  rawJsonDir = dir
-  return rawJson
-end
 
 -- Tabler's codepoints live in Unicode private-use areas (U+E000-U+F8FF),
 -- always in the Basic Multilingual Plane, so a single utf8.char() call is
@@ -35,39 +27,7 @@ local function charFromHex(hex)
   return utf8.char(code)
 end
 
--- `name` -> the glyph's literal character, or nil if it can't be resolved
--- (bad name, missing/unreadable tabler.json). Cached per (assetsDir, name)
--- so a repeat lookup -- every poll tick calls this for the same handful of
--- configured glyphs -- costs a table read, not a fresh scan.
-function M.char(name, assetsDir)
-  if name == nil or name == "" or assetsDir == nil or assetsDir == "" then
-    return nil
-  end
-  local cacheKey = assetsDir .. ":" .. name
-  local cached = cache[cacheKey]
-  if cached ~= nil then
-    if cached == false then
-      return nil
-    end
-    return cached
-  end
-
-  local raw = loadRaw(assetsDir)
-  if raw == nil then
-    cache[cacheKey] = false
-    return nil
-  end
-
-  -- Two-phase lookup: a plain (non-pattern) substring search for the key
-  -- first, which Lua's string library fast-paths well below the cost of its
-  -- pattern engine, then the actual codepoint pattern runs only over a short
-  -- window right after the match instead of the whole ~480KB file. The
-  -- single-pass version of this (the pattern doing both jobs at once, with a
-  -- lazy `[^}]-` in the middle) had this scan exceed Noctalia's Luau CPU
-  -- budget outright on some loads -- confirmed live, badge_mode disabled
-  -- after "repeated timeouts" every time this ran cold. tabler.json's ~5900
-  -- entries make either the key or its codepoint land arbitrarily far into
-  -- the file, so there is no bounding this without a plain search first.
+local function lookupInRaw(raw, name, cacheKey)
   local start = raw:find('"' .. name .. '"', 1, true)
   local char = nil
   if start ~= nil then
@@ -78,6 +38,86 @@ function M.char(name, assetsDir)
   end
   cache[cacheKey] = char or false
   return char
+end
+
+-- Synchronous cache-only lookup (returns nil if tabler.json has not loaded yet).
+function M.char(name, assetsDir)
+  if name == nil or name == "" or assetsDir == nil or assetsDir == "" then
+    return nil
+  end
+  local cacheKey = assetsDir .. ":" .. name
+  local cached = cache[cacheKey]
+  if cached ~= nil then
+    return cached ~= false and cached or nil
+  end
+  local raw = rawByDir[assetsDir]
+  if type(raw) ~= "string" then
+    return nil
+  end
+  return lookupInRaw(raw, name, cacheKey)
+end
+
+-- Async lookup: invokes callback(charOrNil) synchronously on cache hit or once
+-- tabler.json is already in memory; otherwise queues a single readFileAsync
+-- per assetsDir and invokes all waiting callbacks when it completes.
+function M.charAsync(name, assetsDir, callback)
+  if name == nil or name == "" or assetsDir == nil or assetsDir == "" then
+    callback(nil)
+    return
+  end
+
+  local cacheKey = assetsDir .. ":" .. name
+  local cached = cache[cacheKey]
+  if cached ~= nil then
+    callback(cached ~= false and cached or nil)
+    return
+  end
+
+  local raw = rawByDir[assetsDir]
+  if type(raw) == "string" then
+    callback(lookupInRaw(raw, name, cacheKey))
+    return
+  end
+  if raw == false then
+    callback(nil)
+    return
+  end
+
+  local waiters = pendingByDir[assetsDir]
+  if waiters ~= nil then
+    table.insert(waiters, { name = name, cacheKey = cacheKey, cb = callback })
+    return
+  end
+
+  waiters = { { name = name, cacheKey = cacheKey, cb = callback } }
+  pendingByDir[assetsDir] = waiters
+
+  local queued = noctalia.readFileAsync(assetsDir .. "/tabler.json", function(contents, _err)
+    local list = pendingByDir[assetsDir] or {}
+    pendingByDir[assetsDir] = nil
+    if type(contents) == "string" then
+      rawByDir[assetsDir] = contents
+      for _, w in ipairs(list) do
+        local c = cache[w.cacheKey]
+        if c == nil then
+          w.cb(lookupInRaw(contents, w.name, w.cacheKey))
+        else
+          w.cb(c ~= false and c or nil)
+        end
+      end
+    else
+      rawByDir[assetsDir] = false
+      for _, w in ipairs(list) do
+        w.cb(nil)
+      end
+    end
+  end)
+
+  if not queued then
+    -- Queue full: do not cache false so the next call retries cleanly.
+    pendingByDir[assetsDir] = nil
+    callback(nil)
+  end
 end
 
 return M

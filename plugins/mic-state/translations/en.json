@@ -15,6 +15,10 @@
     "scroll_step": {
       "label": "Scroll Volume Step",
       "description": "Percentage points to change the processed microphone volume for each bar scroll step."
+    },
+    "animations_enabled": {
+      "label": "Enable Animations",
+      "description": "Animate pending indicators when switching microphone capture devices."
     }
   }
 }

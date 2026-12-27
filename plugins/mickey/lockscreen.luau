@@ -1,20 +1,33 @@
 --!nonstrict
 
-local input = noctalia.state.get("mickey_input_state") or { mode = "local" }
+local STATE_KEY = "mickey_input_state"
+local COMMAND_KEY = "mickey_command"
+local ACTION_KEY = "mickey_action"
+local FRAME_STEP_MS = 33
+
+local input = noctalia.state.get(STATE_KEY) or { mode = "local" }
 local phase = "idle"
 local elapsed = 0
-local requestId = 0
+local frameAccum = 0
+local plateauSettled = false
+local commandNonce = 0
+local pendingNonce = nil
 local render
+
+local function animationsEnabled()
+  return noctalia.getConfig("animations_enabled") ~= false
+end
 
 local function setPhase(nextPhase)
   phase = nextPhase
   elapsed = 0
-  desktopWidget.setNeedsFrameTick(phase == "recalling" or phase == "returned")
+  frameAccum = 0
+  plateauSettled = false
+  if nextPhase ~= "recalling" then
+    pendingNonce = nil
+  end
+  desktopWidget.setNeedsFrameTick(animationsEnabled() and (phase == "recalling" or phase == "returned"))
   render()
-end
-
-local function animationsEnabled()
-  return noctalia.getConfig("animations_enabled") ~= false
 end
 
 local function recall()
@@ -22,17 +35,11 @@ local function recall()
     return
   end
 
-  requestId += 1
-  local request = requestId
+  commandNonce += 1
+  local nonce = noctalia.nowMs() + commandNonce
+  pendingNonce = nonce
   setPhase("recalling")
-  local accepted = noctalia.runAsync({ "@mickey@", "home" }, function(result)
-    if request == requestId and phase == "recalling" and result.exitCode ~= 0 then
-      setPhase("failed")
-    end
-  end, 3000)
-  if not accepted then
-    setPhase("failed")
-  end
+  noctalia.state.set(COMMAND_KEY, { n = nonce, action = "recall" })
 end
 
 render = function()
@@ -85,7 +92,7 @@ render = function()
       align = "center",
       radius = 11,
       fill = "primary_container",
-      onClick = not pending and recall or nil,
+      onClick = recall,
     }, {
       ui.glyph({
         name = "arrow-left",
@@ -117,10 +124,14 @@ render = function()
   desktopWidget.setVisible(true)
 end
 
-noctalia.state.watch("mickey_input_state", function(value)
+noctalia.state.watch(STATE_KEY, function(value)
   input = value or { mode = "local" }
   if phase == "recalling" and input.mode == "local" then
-    setPhase(if input.connected then "returned" else "idle")
+    if input.connected and animationsEnabled() then
+      setPhase("returned")
+    else
+      setPhase("idle")
+    end
   elseif (phase == "returned" and input.mode ~= "local")
       or (phase == "failed" and input.mode ~= "recallable") then
     setPhase("idle")
@@ -129,22 +140,61 @@ noctalia.state.watch("mickey_input_state", function(value)
   end
 end)
 
-function onFrameTick(deltaMs)
-  if phase ~= "recalling" and phase ~= "returned" then
+noctalia.state.watch(ACTION_KEY, function(value)
+  if type(value) ~= "table" or value.action ~= "recall" then
     return
   end
-  elapsed += tonumber(deltaMs) or 0
-  if phase == "returned" and elapsed >= 650 then
+  if phase == "recalling" and pendingNonce ~= nil and value.n == pendingNonce and not value.ok then
+    setPhase("failed")
+  end
+end)
+
+function onConfigChanged()
+  if not animationsEnabled() and phase == "returned" then
     setPhase("idle")
-  elseif phase == "recalling" and elapsed >= 3200 then
-    setPhase(if input.mode == "recallable" then "failed" else "idle")
-  elseif animationsEnabled() then
-    render()
+    return
+  end
+  desktopWidget.setNeedsFrameTick(animationsEnabled() and (phase == "recalling" or phase == "returned"))
+  render()
+end
+
+function onFrameTick(deltaMs)
+  if not animationsEnabled() or (phase ~= "recalling" and phase ~= "returned") then
+    desktopWidget.setNeedsFrameTick(false)
+    return
+  end
+  local dt = tonumber(deltaMs) or 0
+  elapsed += dt
+  if phase == "returned" then
+    if elapsed >= 650 then
+      setPhase("idle")
+      return
+    end
+    -- Skip redundant renders during the static 220..470 ms plateau.
+    if elapsed >= 220 and elapsed < 470 then
+      if not plateauSettled then
+        plateauSettled = true
+        frameAccum = 0
+        render()
+      end
+      return
+    end
+    frameAccum += dt
+    if frameAccum >= FRAME_STEP_MS then
+      frameAccum = frameAccum % FRAME_STEP_MS
+      render()
+    end
+  elseif phase == "recalling" then
+    if elapsed >= 3200 then
+      setPhase(if input.mode == "recallable" then "failed" else "idle")
+      return
+    end
+    frameAccum += dt
+    if frameAccum >= FRAME_STEP_MS then
+      frameAccum = frameAccum % FRAME_STEP_MS
+      render()
+    end
   end
 end
 
 render()
-
-function update()
-  render()
-end

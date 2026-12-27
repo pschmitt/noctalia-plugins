@@ -1,6 +1,8 @@
 {
   lib,
   stdenvNoCC,
+  power-profiles-daemon,
+  systemd,
 }:
 
 stdenvNoCC.mkDerivation {
@@ -31,9 +33,13 @@ stdenvNoCC.mkDerivation {
     dest=$out/share/noctalia-plugins/fan-control
     mkdir -p "$dest"
 
-    cp plugin.toml README.md LICENSE service.luau widget.luau panel.luau "$dest"/
+    cp plugin.toml README.md LICENSE widget.luau panel.luau "$dest"/
     cp -r lib scripts translations "$dest"/
     chmod +x "$dest"/scripts/*.sh
+
+    substitute service.luau "$dest"/service.luau \
+      --subst-var-by busctl ${systemd}/bin/busctl \
+      --subst-var-by powerprofilesctl ${power-profiles-daemon}/bin/powerprofilesctl
 
     runHook postInstall
   '';

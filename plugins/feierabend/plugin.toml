@@ -1,17 +1,15 @@
-# Feierabend countdown indicator — lockscreen (and optionally bar) display
-# for the shutdown countdown armed by `zhj feierabend countdown-start`
+# Feierabend countdown indicator — lockscreen and bar display for the shutdown
+# countdown armed by `zhj feierabend countdown-start`
 # (~/.config/zsh/plugins/local/homeassistant.zsh, wired to the go-hass-agent
 # "Feierabend Start" button). That countdown writes the remaining seconds as
-# plain text to state_file once a second and removes it on stop/abort; this
-# plugin just tails that file and shows it. Ported from the old hyprlock
-# `cmd[update:1000] cat ~/.local/state/feierabend-countdown` label
-# (home-manager/gui/hyprland/services/hyprlock.nix in nixos-config) after
-# Noctalia replaced hyprlock as the session locker.
+# plain text to state_file once a second (or pushes over IPC) and removes it
+# on stop/abort; this plugin tails those files asynchronously and renders the
+# status on the lockscreen and/or bar.
 
 id = "pschmitt/feierabend"
 name = "Feierabend Countdown"
-version = "0.2.0"
-plugin_api = 14
+version = "0.3.0"
+plugin_api = 63
 author = "pschmitt"
 license = "MIT"
 tags = ["lockscreen", "bar", "utility"]
@@ -67,6 +65,10 @@ max = 72
 [[service]]
 id = "poller"
 entry = "service.luau"
+
+[[widget]]
+id = "bar"
+entry = "bar.luau"
 
 [[desktop_widget]]
 id = "lockscreen"

@@ -9,10 +9,13 @@
     "power_profile_error_body": "Could not change the power profile. Check that power-profiles-daemon is running.",
     "power_profile_error_title": "Power profile"
   },
+  "osd": {
+    "caffeine_off": "Caffeine off",
+    "caffeine_on": "Caffeine on"
+  },
   "panel": {
     "auto": "Auto",
     "balanced": "Balanced",
-    "battery": "Battery",
     "battery_health": "Battery health",
     "caffeine": "Caffeine",
     "caffeine_disabled": "Off",
@@ -26,7 +29,6 @@
     "load_average": "Load average",
     "manual": "Manual",
     "not_available": "Not available",
-    "other_devices": "Other devices",
     "open_settings": "Plugin settings",
     "performance": "Performance",
     "plugged": "Plugged in",
@@ -40,7 +42,10 @@
     "time_to_full": "Time to full"
   },
   "settings": {
-    "animations_enabled": { "label": "Enable animations", "description": "Animate busy and pending states in the popup, such as the cycling hourglass on buttons while a command runs." },
+    "animations_enabled": {
+      "label": "Enable animations",
+      "description": "Animate spinning fan icons and pending indicators in the popup."
+    },
     "action": {
       "description": "What this bar-widget interaction does",
       "options": {
@@ -135,7 +140,7 @@
     },
     "show_fan_controls": {
       "label": "Show fan controls",
-      "description": "Show fan Auto, Full blast, and Manual controls in the power panel when the Fan Control plugin is available."
+      "description": "Show fan Auto, Full blast, and Manual controls in the power panel when supported fan hardware is detected."
     },
     "show_tdp_controls": {
       "label": "Show TDP control",

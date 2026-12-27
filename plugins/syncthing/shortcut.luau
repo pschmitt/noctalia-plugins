@@ -5,7 +5,8 @@
 -- (Syncthing's global pause), click again to resume. Mirrors the state
 -- published by the poller service.
 
-local snapshot = nil
+local initial = noctalia.state.get("st.snapshot")
+local snapshot = type(initial) == "table" and initial or nil
 local cmdNonce = 0
 
 local function allPaused()
@@ -29,15 +30,24 @@ local function render()
   shortcut.setEnabled(reachable())
 end
 
-noctalia.state.watch("st.snapshot", function(encoded)
-  snapshot = encoded and noctalia.json.decode(encoded) or nil
+noctalia.state.watch("st.snapshot", function(val)
+  snapshot = type(val) == "table" and val or nil
   render()
 end)
 
 function onClick()
+  local paused = allPaused()
+  local action = paused and "resume_all" or "pause_all"
   cmdNonce += 1
-  local action = allPaused() and "resume_all" or "pause_all"
-  noctalia.state.set("st.cmd", noctalia.json.encode({ n = cmdNonce, action = action }))
+  noctalia.state.set("st.cmd", {
+    n = `{noctalia.nowMs()}-{cmdNonce}`,
+    action = action,
+  })
+  if paused then
+    noctalia.osd.show("cloud-network", noctalia.tr("osd.resumed-all"))
+  else
+    noctalia.osd.show("cloud-pause", noctalia.tr("osd.paused-all"), { inactive = true })
+  end
 end
 
 render()

@@ -1,13 +1,13 @@
 id          = "pschmitt/fan-control"
 name        = "Fan Control"
-version     = "1.6.0"
-plugin_api  = 42
+version     = "1.7.0"
+plugin_api  = 63
 author      = "pschmitt (fork of piero-93/thinkpad-fan)"
-license     = "GPL-3.0"
+license     = "GPL-3.0-only"
 icon        = "car-fan"
 description = "Fan speed monitor and manual control for thinkpad_acpi (ThinkPad) and generic hwmon PWM fans (Dell dell-smm-hwmon, GPD gpdfan, etc.) — no root at runtime."
 tags        = ["bar", "panel", "system", "hardware", "indicator", "utility"]
-dependencies = ["sh", "cat", "nproc"]
+dependencies = ["sh", "busctl", "powerprofilesctl"]
 
 [[setting]]
 key            = "bar_display"
@@ -64,11 +64,14 @@ default        = 10
 min            = 1
 max            = 60
 
+[[setting]]
+key            = "animations_enabled"
+type           = "bool"
+label_key      = "settings.animations_enabled.label"
+description_key = "settings.animations_enabled.description"
+default        = true
+
 # ── Colors ───────────────────────────────────────────────────────────────────
-# Whether the icon and/or the bar text get tinted at all, what decides the
-# tint (color_trigger), and the colors for each trigger. Every *_color
-# setting defaults to empty, which keeps the theme-relative token named in
-# its description; set one to override just that state/tier.
 
 [[setting]]
 key            = "colorize_icon"
@@ -124,7 +127,7 @@ key            = "load_high_color"
 type           = "color"
 label_key      = "settings.load_high_color.label"
 description_key = "settings.load_high_color.description"
-default        = "on_error"
+default        = "error"
 
 # color_trigger = "temp": below temp_threshold_low / between / at-or-above
 # temp_threshold_high.
@@ -303,7 +306,7 @@ entry = "widget.luau"
 [[panel]]
 id              = "panel"
 entry           = "panel.luau"
-width           = 340
+width           = 372
 height          = "content"
 max_height      = 480
 placement       = "attached"

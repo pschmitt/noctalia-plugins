@@ -15,7 +15,7 @@ local function unquote(value)
   value = trim(value)
   if value == "" then return "" end
   if value:sub(1, 1) == '"' and value:sub(-1) == '"' then
-    return (value:sub(2, -2):gsub('\\"', '"'))
+    return (value:sub(2, -2):gsub('\\"', '"'):gsub("\\\\", "\\"))
   end
   if value:sub(1, 1) == "'" and value:sub(-1) == "'" then
     return (value:sub(2, -2):gsub("''", "'"))
@@ -23,17 +23,60 @@ local function unquote(value)
   return value
 end
 
--- "[a, \"b c\", d]" -> { "a", "b c", "d" }. Kept flat on purpose: every flow
--- item here is a plain argv token, never a nested structure.
+-- "[a, \"b, c\", d]" -> { "a", "b, c", "d" }. Kept flat on purpose: every flow
+-- item here is a plain argv token, never a nested structure. Commas inside
+-- single- or double-quoted items are preserved.
 local function flowList(value)
   value = trim(value)
   if value:sub(1, 1) ~= "[" or value:sub(-1) ~= "]" then return nil end
   local inner = value:sub(2, -2)
   local items = {}
   if trim(inner) == "" then return items end
-  for item in (inner .. ","):gmatch("([^,]*),") do
-    table.insert(items, unquote(item))
+
+  local buf = {}
+  local quote = nil
+  local i = 1
+  local len = #inner
+  while i <= len do
+    local ch = inner:sub(i, i)
+    if quote == '"' then
+      if ch == "\\" and i < len then
+        buf[#buf + 1] = inner:sub(i, i + 1)
+        i += 2
+      else
+        buf[#buf + 1] = ch
+        if ch == '"' then
+          quote = nil
+        end
+        i += 1
+      end
+    elseif quote == "'" then
+      if ch == "'" and inner:sub(i + 1, i + 1) == "'" then
+        buf[#buf + 1] = "''"
+        i += 2
+      else
+        buf[#buf + 1] = ch
+        if ch == "'" then
+          quote = nil
+        end
+        i += 1
+      end
+    else
+      if ch == '"' or ch == "'" then
+        quote = ch
+        buf[#buf + 1] = ch
+        i += 1
+      elseif ch == "," then
+        table.insert(items, unquote(table.concat(buf)))
+        buf = {}
+        i += 1
+      else
+        buf[#buf + 1] = ch
+        i += 1
+      end
+    end
   end
+  table.insert(items, unquote(table.concat(buf)))
   return items
 end
 
@@ -44,9 +87,9 @@ local function scalarOrList(value)
 end
 
 -- Parses the file's text into { buttons = { { label = ..., icon = ...,
--- obs_cli = {...} | command = {...}, color = ... },
--- ... } }. Any line outside a recognized `buttons:` list item is ignored,
--- so unrelated top-level keys (reserved for future use) don't error out.
+-- obs_cli = {...} | command = {...}, bg = ..., fg = ... }, ... } }.
+-- Any line outside a recognized `buttons:` list item is ignored, so unrelated
+-- top-level keys (reserved for future use) don't error out.
 function M.parse(text)
   local buttons = {}
   local current = nil

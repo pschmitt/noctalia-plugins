@@ -1,4 +1,8 @@
 {
+  "event": {
+    "achieved": "🍻 FEIERABEND achieved",
+    "cancelled": "🥲 Feierabend aborted!"
+  },
   "settings": {
     "state_file": {
       "label": "State file",
@@ -24,5 +28,9 @@
       "label": "Font size",
       "description": "Text size, in pixels."
     }
+  },
+  "tooltip": {
+    "countdown": "Countdown",
+    "status": "Status"
   }
 }

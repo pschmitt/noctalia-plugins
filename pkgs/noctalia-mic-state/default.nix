@@ -30,7 +30,7 @@ stdenv.mkDerivation {
 
   buildPhase = ''
     runHook preBuild
-    $CC -O2 -Wall -Wextra -o noctalia-mic-meter mic-meter.c $(pkg-config --cflags --libs libpulse-simple) -lm
+    $CC -O2 -Wall -Wextra -o noctalia-mic-meter mic-meter.c $(pkg-config --cflags --libs libpulse) -lm
     runHook postBuild
   '';
 

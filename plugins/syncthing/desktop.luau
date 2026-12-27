@@ -7,7 +7,8 @@
 local statusIcon = require("./lib/status_icon.luau")
 local stateColors = require("./lib/state_colors.luau")
 
-local snapshot = nil
+local initial = noctalia.state.get("st.snapshot")
+local snapshot = type(initial) == "table" and initial or nil
 
 local function formatRate(bytesPerSec)
   local units = { "B", "KB", "MB", "GB" }
@@ -68,18 +69,13 @@ local function render()
   desktopWidget.render(ui.column({ gap = 8, padding = 10, fill = "surface_container/0.4", radius = 12 }, children))
 end
 
-noctalia.state.watch("st.snapshot", function(encoded)
-  snapshot = encoded and noctalia.json.decode(encoded) or nil
+noctalia.state.watch("st.snapshot", function(val)
+  snapshot = type(val) == "table" and val or nil
   render()
 end)
 
-function update()
-  noctalia.setUpdateInterval(5000)
-  -- See bar.luau: watch only fires on the next publish, so pick up the current
-  -- snapshot when this widget starts.
-  if not snapshot then
-    local encoded = noctalia.state.get("st.snapshot")
-    snapshot = encoded and noctalia.json.decode(encoded) or nil
-  end
+function onConfigChanged()
   render()
 end
+
+render()

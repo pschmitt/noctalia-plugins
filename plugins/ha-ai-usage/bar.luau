@@ -1,18 +1,29 @@
 --!nonstrict
 
 local shared = require("./shared.luau")
-local items = noctalia.state.get("ha_ai_usage.items") or {}
-local errorMessage = noctalia.state.get("ha_ai_usage.error") or ""
-local problems = noctalia.state.get("ha_ai_usage.problems") or {}
+
+local items = {}
+local errorMessage = ""
+local problems = {}
+local commandSerial = 0
+
+local function applyState(state)
+  if type(state) ~= "table" then return end
+  items = type(state.items) == "table" and state.items or {}
+  errorMessage = type(state.error) == "string" and state.error or ""
+  problems = type(state.problems) == "table" and state.problems or {}
+end
+
+applyState(noctalia.state.get("ha_ai_usage.state"))
 
 local function providerIcon(card, size, color)
   if card.image then return ui.image({ path = card.image, width = size, height = size, fit = "contain" }) end
   return ui.glyph({ name = card.glyph, size = size, color = color })
 end
 
-local function selectedCards()
+local function selectedCards(allCards)
   local limit = math.max(1, math.min(20, tonumber(shared.config("bar_metric_limit", 3)) or 3))
-  local cards = shared.filterCards(shared.cards(items), shared.config("bar_card_filter", ""))
+  local cards = shared.filterCards(allCards, shared.config("bar_card_filter", ""))
   return shared.selectWindow(cards, shared.config("bar_metric_window", "short"), limit)
 end
 
@@ -33,6 +44,7 @@ end
 -- dropping its capsule background (reported live, see git log).
 local function metricNodes(metric, stacked)
   local nodes = {}
+  if not metric then return nodes end
   if noctalia.getConfig("bar_show_progress") ~= false and metric.used ~= nil then
     nodes[#nodes + 1] = ui.progress({
       progress = metric.used / 100,
@@ -52,10 +64,6 @@ local function metricNodes(metric, stacked)
       maxLines = 1,
     })
   end
-  -- Only checks its own toggle plus the icon-mode bail-out above, same as
-  -- bar_show_name/bar_show_progress/bar_show_value -- it used to also
-  -- require mode == "detailed", which was redundant now that "detailed" is
-  -- the only non-icon mode.
   if noctalia.getConfig("bar_show_reset") == true and metric.reset ~= "" then
     nodes[#nodes + 1] = ui.label({ text = "↻ " .. shared.resetText(metric.reset, true), fontSize = stacked and 8 or 10, color = "on_surface_variant", maxLines = 1 })
   end
@@ -69,18 +77,26 @@ end
 local function windowMetrics(card)
   local short = shared.metricForWindow(card, "short")
   local weekly = shared.metricForWindow(card, "weekly")
-  local metrics = { short }
-  if weekly ~= short then metrics[#metrics + 1] = weekly end
+  local metrics = {}
+  if short then metrics[#metrics + 1] = short end
+  if weekly and weekly ~= short then metrics[#metrics + 1] = weekly end
   return metrics
 end
 
 local function segment(card)
   local mode = shared.config("bar_display_mode", "detailed")
   local window = shared.config("bar_metric_window", "short")
-  local metrics = window == "both" and windowMetrics(card) or { shared.metricForWindow(card, window) or card.primary }
+  local metrics
+  if window == "both" then
+    metrics = windowMetrics(card)
+  else
+    local chosen = shared.metricForWindow(card, window) or card.primary
+    metrics = chosen and { chosen } or {}
+  end
   local iconSize = tonumber(shared.config("bar_icon_size", 16)) or 16
+  local leadUsed = metrics[1] and metrics[1].used or (card.primary and card.primary.used or nil)
   local children = {
-    providerIcon(card, iconSize, shared.colorFor(metrics[1].used)),
+    providerIcon(card, iconSize, shared.colorFor(leadUsed)),
   }
   if mode == "icon" then return ui.row({ align = "center" }, children) end
   if noctalia.getConfig("bar_show_name") == true then
@@ -92,12 +108,9 @@ local function segment(card)
     for _, metric in ipairs(metrics) do
       rows[#rows + 1] = ui.row({ align = "center", gap = gap }, metricNodes(metric, true))
     end
-    -- Text (value/reset) makes each row noticeably taller than a bare
-    -- progress bar, so the column needs less of its own gap to stay inside
-    -- the same total height budget the bar-height-derived fix above assumes.
     local textShown = noctalia.getConfig("bar_show_value") == true or noctalia.getConfig("bar_show_reset") == true
     children[#children + 1] = ui.column({ gap = textShown and 1 or 4, justify = "center" }, rows)
-  else
+  elseif metrics[1] then
     for _, node in ipairs(metricNodes(metrics[1], false)) do children[#children + 1] = node end
   end
   return ui.row({ align = "center", gap = gap }, children)
@@ -108,16 +121,8 @@ end
 -- bar_card_filter, bar_metric_limit and bar_metric_window. One quota per
 -- line, each kept short ("Weekly 21%") — the tooltip ellipsizes wide values,
 -- so reset times stay in the panel.
---
--- Only the headline quotas make it in: each account's fixed-length
--- session/weekly windows (including Antigravity's Gemini, 3P, and Argon buckets),
--- never Copilot's non-windowed per-category counters. Providers
--- that expose no time window at all (Copilot) fall back to their primary quota
--- so the account still shows a number instead of an empty row.
 local function tooltip(cards)
   local rows = {}
-  -- Broken integrations first: they are why the bar shows a warning, and an
-  -- account whose sensors are all unavailable has no row of its own below.
   for _, problem in ipairs(problems) do
     rows[#rows + 1] = { key = "⚠ " .. tostring(problem.title), value = tostring(problem.detail) }
   end
@@ -134,8 +139,18 @@ local function tooltip(cards)
   return rows
 end
 
+local function needsResetTick()
+  return noctalia.getConfig("bar_show_reset") == true
+    and shared.config("bar_display_mode", "detailed") ~= "icon"
+end
+
+local function syncUpdateInterval()
+  noctalia.setUpdateInterval(needsResetTick() and 30000 or 3600000)
+end
+
 local function render()
-  local cards = selectedCards()
+  local allCards = shared.cards(items)
+  local cards = selectedCards(allCards)
   local children = {}
   for _, card in ipairs(cards) do
     children[#children + 1] = segment(card)
@@ -144,8 +159,6 @@ local function render()
     children[#children + 1] = ui.glyph({ name = "chart-donut-3", size = tonumber(shared.config("bar_icon_size", 16)) or 16, color = "on_surface_variant" })
   end
   if #problems > 0 then
-    -- A broken integration hides its account entirely (no data, no
-    -- segment), so this triangle is the only trace of it in the bar.
     local warning = { ui.glyph({ name = "alert-triangle", size = tonumber(shared.config("bar_icon_size", 16)) or 16, color = "error" }) }
     if #problems > 1 then
       warning[#warning + 1] = ui.label({ text = tostring(#problems), fontSize = 10, fontWeight = "bold", color = "error", maxLines = 1 })
@@ -156,33 +169,25 @@ local function render()
   end
   local gap = tonumber(shared.config("bar_spacing", 6)) or 6
   barWidget.render(ui.row({ align = "center", gap = gap * 2 }, children))
-  barWidget.setTooltip(tooltip(shared.cards(items)))
+  barWidget.setTooltip(tooltip(allCards))
 end
 
-noctalia.state.watch("ha_ai_usage.items", function(value)
-  items = type(value) == "table" and value or {}
-  render()
-end)
-
-noctalia.state.watch("ha_ai_usage.error", function(value)
-  errorMessage = type(value) == "string" and value or ""
-  render()
-end)
-
-noctalia.state.watch("ha_ai_usage.problems", function(value)
-  problems = type(value) == "table" and value or {}
+noctalia.state.watch("ha_ai_usage.state", function(value)
+  applyState(value)
   render()
 end)
 
 function update()
-  noctalia.setUpdateInterval(2000)
+  if not needsResetTick() then return end
   render()
 end
 
 function onConfigChanged()
+  syncUpdateInterval()
   render()
 end
 
+syncUpdateInterval()
 render()
 
 function onClick()
@@ -190,5 +195,9 @@ function onClick()
 end
 
 function onRightClick()
-  noctalia.state.set("ha_ai_usage.command", { action = "refresh" })
+  commandSerial += 1
+  noctalia.state.set("ha_ai_usage.command", {
+    action = "refresh",
+    n = tostring(noctalia.nowMs()) .. "-" .. tostring(commandSerial),
+  })
 end

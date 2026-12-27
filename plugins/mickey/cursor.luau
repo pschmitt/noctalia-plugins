@@ -1,3 +1,5 @@
+--!nonstrict
+
 local outputName = noctalia.getConfig("output")
 local point = noctalia.state.get("mickey_away_cursor")
 
@@ -14,18 +16,20 @@ local function render()
     return
   end
 
+  local outW = output.width or ((output.pixelWidth or 0) / (output.scaleFactor or output.scale or 1))
+  local outH = output.height or ((output.pixelHeight or 0) / (output.scaleFactor or output.scale or 1))
   local scale = math.max(0.01, noctalia.getSetting("accessibility.ui_scale") or 1)
   local width, height, gap = 28, 19, 8
-  local x = if point.x > output.width - width - 12
+  local x = if point.x > outW - width - 12
     then math.max(0, point.x - width - gap) else point.x + 12
   local y = if point.y >= height + gap
-    then point.y - height - gap else math.min(output.height - height, point.y + gap)
+    then point.y - height - gap else math.min(outH - height, point.y + gap)
 
   -- Fill the lock surface with a passive layout and offset the badge inside
   -- it. No node handles pointer events, so the login and recall UI stay usable.
   desktopWidget.render(ui.column({
-    minWidth = output.width / scale,
-    minHeight = output.height / scale,
+    minWidth = outW / scale,
+    minHeight = outH / scale,
     gap = 0,
     align = "start",
     justify = "start",
@@ -36,14 +40,14 @@ local function render()
       ui.row({
         minWidth = width / scale,
         minHeight = height / scale,
-        fill = "#262239",
-        border = "#baa3e8",
+        fill = "surface_container",
+        border = "primary",
         borderWidth = 1 / scale,
         radius = height / (2 * scale),
         align = "center",
         justify = "center",
       }, {
-        ui.label({ text = "zZ", fontSize = 11 / scale, fontWeight = "bold", color = "#f1e6ff" }),
+        ui.label({ text = "zZ", fontSize = 11 / scale, fontWeight = "bold", color = "on_surface" }),
       }),
     }),
   }))
@@ -55,8 +59,9 @@ noctalia.state.watch("mickey_away_cursor", function(value)
   render()
 end)
 
-render()
-
-function update()
+function onConfigChanged()
+  outputName = noctalia.getConfig("output")
   render()
 end
+
+render()

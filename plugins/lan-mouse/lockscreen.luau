@@ -1,19 +1,29 @@
 --!nonstrict
 -- Show the return action only for confirmed incoming input in the local
--- daemon snapshot. The helper restarts this host's daemon to release input.
+-- daemon snapshot. The service runs the host helper to release input.
 
-local state = noctalia.state.get("lan_mouse_status") or { serviceActive = false, incoming = false, incomingFrom = nil }
-local pending = false
+local STATUS_KEY = "lan_mouse_status"
+local COMMAND_KEY = "lan_mouse_cmd"
+local ACTION_KEY = "lan_mouse_action"
 
-local function goBackPath()
-  local configured = noctalia.string.trim(noctalia.getConfig("go_back_command") or "")
-  if configured == "" then
-    configured = "~/.config/lan-mouse/go-back"
+local state = noctalia.state.get(STATUS_KEY) or { serviceActive = false, incoming = false, incomingFrom = nil }
+local pendingNonce = nil
+local commandNonce = 0
+
+local render
+
+local function onGoBack()
+  if pendingNonce ~= nil then
+    return
   end
-  return noctalia.expandPath(configured)
+  commandNonce += 1
+  local nonce = noctalia.nowMs() + commandNonce
+  pendingNonce = nonce
+  render()
+  noctalia.state.set(COMMAND_KEY, { n = nonce, action = "go_back" })
 end
 
-local function render()
+render = function()
   local renderer = desktopWidget or barWidget
   if renderer == nil then
     return
@@ -21,16 +31,9 @@ local function render()
 
   -- Always commit the *same* row node (same type/props) and toggle its own
   -- `visible` prop, rather than swapping between two differently-shaped
-  -- trees (an earlier version rendered a single near-invisible ui.label
-  -- while idle and this full ui.row only once incoming) -- that swap is the
-  -- likely cause of a real bug seen live 2026-09-17: after the button was
-  -- used once and the widget went idle, the *next* time it should have
-  -- reappeared it rendered as a visible-but-empty button. Children are
-  -- also emptied while hidden (not just left in place under visible=false)
-  -- -- `ui.row({ visible = false }, {})` is the exact pattern used
-  -- elsewhere in this repo (timewarrior/panel.luau) for "hide this row
-  -- entirely", always paired with empty children there.
+  -- trees, and empty children while hidden.
   local visible = state.serviceActive == true and state.controlKnown == true and state.incoming == true
+  local pending = pendingNonce ~= nil
   renderer.render(ui.row({
     gap = 6,
     align = "center",
@@ -38,20 +41,7 @@ local function render()
     fill = "surface_container/0.4",
     radius = 12,
     visible = visible,
-    onClick = function()
-      if pending then
-        return
-      end
-      pending = true
-      render()
-      noctalia.runAsync({ goBackPath() }, function(result)
-        pending = false
-        if result.exitCode ~= 0 then
-          noctalia.log("lan-mouse go-back failed: " .. noctalia.string.trim(result.stderr or ""))
-        end
-        render()
-      end, 5000)
-    end,
+    onClick = onGoBack,
   }, visible and {
     ui.glyph({ name = "mouse", size = 14, color = "on_surface_variant" }),
     ui.label({
@@ -62,15 +52,22 @@ local function render()
   } or {}))
 end
 
-noctalia.state.watch("lan_mouse_status", function(value)
-  if type(value) == "table" then
-    state = value
+noctalia.state.watch(STATUS_KEY, function(value)
+  if type(value) ~= "table" then
+    return
+  end
+  state = value
+  if pendingNonce ~= nil and (not state.serviceActive or not state.incoming) then
+    pendingNonce = nil
+  end
+  render()
+end)
+
+noctalia.state.watch(ACTION_KEY, function(value)
+  if type(value) == "table" and value.action == "go_back" and pendingNonce ~= nil and value.n == pendingNonce then
+    pendingNonce = nil
     render()
   end
 end)
 
 render()
-
-function update()
-  render()
-end

@@ -33,7 +33,8 @@ stdenvNoCC.mkDerivation {
 
     cp plugin.toml bar.luau panel.luau lockscreen.luau README.md "$dest"/
     substitute service.luau "$dest"/service.luau \
-      --replace-fail "@systemctl@" "${lib.getExe' systemd "systemctl"}"
+      --replace-fail "@systemctl@" "${lib.getExe' systemd "systemctl"}" \
+      --replace-fail "@systemd-run@" "${lib.getExe' systemd "systemd-run"}"
     cp -r assets "$dest"/
     cp -r translations "$dest"/
 

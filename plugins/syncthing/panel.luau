@@ -3,12 +3,9 @@
 --
 -- Header with live state + refresh and a pause toggle that targets whatever
 -- is on screen (bulk pause-all/resume-all on the list views, the single
--- selected folder/device in a detail view), stat tiles (devices / folders /
--- pending), list views, and folder/device detail pages with their relevant
--- actions and metadata (rescan/open-folder, device QR/shared folders).
---
--- Per-row buttons pass a closure that captures the row's folder or device, so
--- neither list has a length limit and there are no numbered callback globals.
+-- selected folder/device in a detail view), segmented Folders/Devices tabs,
+-- list views with right-click context menus and live sync progress rings, and
+-- folder/device detail pages with clickable file reveal and QR pairing.
 
 local statusIcon = require("./lib/status_icon.luau")
 local stateColors = require("./lib/state_colors.luau")
@@ -19,7 +16,7 @@ local PANEL_PADDING = 14
 local snapshot = nil
 local isOpen = false
 local cmdNonce = 0
--- Active list tab: "folders" | "devices" (Syncthing Tray-style tabs).
+-- Active view: "folders" | "devices" | "folder" | "device"
 local view = "folders"
 local selectedFolderId = nil
 local selectedDeviceId = nil
@@ -29,35 +26,46 @@ local deviceQr = nil
 local deviceQrLoading = false
 local render
 
--- A folder rescan has no spinner of its own to wait on, so the rescan button
--- cycles an hourglass until the next folder detail or snapshot arrives (or
--- RESCAN_TIMEOUT_MS passes). Glyphs cannot be rotated, so the motion is a
--- glyph swap on the panel's frame tick, which only runs while a rescan waits.
+-- Busy / optimistic states with timeout fallbacks so failed commands never
+-- leave controls wedged.
 local RESCAN_TIMEOUT_MS = 5000
+local START_TIMEOUT_MS = 15000
+local PAUSE_TIMEOUT_MS = 8000
+local SPIN_INTERVAL_MS = 100
+local SPIN_STEP_DEG = 30
 local BUSY_GLYPHS = { "hourglass-empty", "hourglass-low", "hourglass-high", "hourglass" }
 local BUSY_INTERVAL_MS = 200
+
 local rescanSince = nil
+local startingSince = nil
+-- { target = "bulk-folders" | "bulk-devices" | "folder:<id>" | "device:<id>", expectedPaused = bool, since = ms }
+local pausePending = nil
+local spinAngle = 0
+local spinElapsedMs = 0
 local busyFrame = 1
 local busyElapsedMs = 0
-
--- Hover handlers exist only to keep the indicator buttons' input areas live
--- (see folderRow); there is nothing to do when the pointer arrives.
-function noop() end
 
 local function tr(key, subst)
   return noctalia.tr(key, subst)
 end
 
+local function animationsEnabled()
+  return noctalia.getConfig("animations_enabled") ~= false
+end
+
 local function sendCmd(action, folderId, deviceId)
   cmdNonce += 1
-  local command = { n = cmdNonce, action = action }
+  local command = {
+    n = `{noctalia.nowMs()}-{cmdNonce}`,
+    action = action,
+  }
   if folderId then
     command.folder = folderId
   end
   if deviceId then
     command.device = deviceId
   end
-  noctalia.state.set("st.cmd", noctalia.json.encode(command))
+  noctalia.state.set("st.cmd", command)
 end
 
 local function selectedFolder()
@@ -84,6 +92,20 @@ local function selectedDevice()
   return nil
 end
 
+local function deviceSyncing(device)
+  return device.connected and not device.paused and (device.completion or 100) < 100
+end
+
+local function deviceState(device)
+  if device.paused then
+    return "paused"
+  end
+  if not device.connected then
+    return "error"
+  end
+  return deviceSyncing(device) and "syncing" or "idle"
+end
+
 local function splitTimestamp(value)
   return (value or ""):match("^(%d%d%d%d%-%d%d%-%d%d)T(%d%d:%d%d)")
 end
@@ -105,11 +127,20 @@ local function formatBytes(bytes)
   return `{rounded} {units[index]}`
 end
 
+local UNCONFIGURED_DETAILS = {
+  ["no-url"] = "detail.no-url",
+  ["no-api-key"] = "detail.no-api-key",
+  ["no-folders"] = "detail.no-folders",
+}
+
 local function statusSummary()
   if not snapshot then
     return tr("state.unconfigured")
   end
   local state = snapshot.state
+  if state == "unconfigured" and UNCONFIGURED_DETAILS[snapshot.detail] then
+    return tr(UNCONFIGURED_DETAILS[snapshot.detail])
+  end
   if state == "idle" then
     if snapshot.devices.configured > 0 then
       return tr("summary.idle-devices", {
@@ -152,15 +183,63 @@ local function bulkPauseLabel(paused)
   return tr(paused and `panel.resume-all-{kind}` or `panel.pause-all-{kind}`)
 end
 
--- Forward declaration: the detail-aware header uses the same folder state
--- wording as the rows below.
+local function pauseConfirmedBySnapshot(snap)
+  if not pausePending or not snap then
+    return false
+  end
+  local target = pausePending.target
+  if target == "bulk-folders" then
+    local allP = snap.totals.monitoredFolders > 0 and snap.totals.pausedFolders >= snap.totals.monitoredFolders
+    return allP == pausePending.expectedPaused
+  elseif target == "bulk-devices" then
+    local allP = snap.devices.configured > 0 and snap.devices.paused >= snap.devices.configured
+    return allP == pausePending.expectedPaused
+  elseif target:sub(1, 7) == "folder:" then
+    local id = target:sub(8)
+    for _, f in snap.folders do
+      if f.id == id then
+        return f.paused == pausePending.expectedPaused
+      end
+    end
+  elseif target:sub(1, 7) == "device:" then
+    local id = target:sub(8)
+    for _, d in snap.devicesList do
+      if d.id == id then
+        return d.paused == pausePending.expectedPaused
+      end
+    end
+  end
+  return false
+end
+
+local function joinFolderPath(basePath, relPath)
+  local base = noctalia.string.trim(basePath or "")
+  local rel = noctalia.string.trim(relPath or "")
+  if base == "" or rel == "" then
+    return nil
+  end
+  base = base:gsub("/+$", "")
+  rel = rel:gsub("^/+", "")
+  return `{base}/{rel}`
+end
+
+-- Forward declarations.
 local folderStateText
 local deviceStateText
 
 -- ── Per-row actions ──────────────────────────────────────────────────────────
 
 local function togglePaused(kind, id, paused)
+  if pausePending ~= nil then
+    return
+  end
   local verb = paused and "resume" or "pause"
+  pausePending = {
+    target = `{kind}:{id}`,
+    expectedPaused = not paused,
+    since = noctalia.nowMs(),
+  }
+  render()
   sendCmd(`{kind}_{verb}`, id)
 end
 
@@ -170,6 +249,7 @@ local function openFolderDetails(folder)
   view = "folder"
   folderDetail = nil
   folderDetailLoading = true
+  rescanSince = nil
   render()
   sendCmd("folder_details", folder.id)
 end
@@ -180,6 +260,7 @@ local function openDeviceDetails(device)
   view = "device"
   deviceQr = nil
   deviceQrLoading = true
+  rescanSince = nil
   render()
   sendCmd("device_qr", nil, device.id)
 end
@@ -192,51 +273,178 @@ local function copyDeviceId(device)
   end
 end
 
+local function openFolderContextMenu(folder)
+  panel.openContextMenu({
+    items = {
+      { kind = "header", label = folder.label },
+      { id = "folder:rescan", label = tr("panel.folder-rescan"), enabled = not folder.paused },
+      {
+        id = folder.paused and "folder:resume" or "folder:pause",
+        label = folder.paused and tr("panel.folder-resume") or tr("panel.folder-pause"),
+        enabled = pausePending == nil,
+      },
+      { kind = "separator" },
+      { id = "folder:open", label = tr("panel.open-folder"), enabled = folder.path ~= "" },
+    },
+    onActivate = "onRowMenuAction",
+    context = folder.id,
+  })
+end
+
+local function openDeviceContextMenu(device)
+  panel.openContextMenu({
+    items = {
+      { kind = "header", label = device.name },
+      {
+        id = device.paused and "device:resume" or "device:pause",
+        label = device.paused and tr("panel.device-resume") or tr("panel.device-pause"),
+        enabled = not device.isSelf and pausePending == nil,
+      },
+      { kind = "separator" },
+      { id = "device:copy-id", label = tr("panel.copy-device-id") },
+    },
+    onActivate = "onRowMenuAction",
+    context = device.id,
+  })
+end
+
+function onRowMenuAction(actionId, targetId)
+  if type(targetId) ~= "string" or targetId == "" then
+    return
+  end
+  if actionId == "folder:rescan" then
+    sendCmd("rescan", targetId)
+  elseif actionId == "folder:pause" then
+    togglePaused("folder", targetId, false)
+  elseif actionId == "folder:resume" then
+    togglePaused("folder", targetId, true)
+  elseif actionId == "folder:open" then
+    sendCmd("open_folder", targetId)
+  elseif actionId == "device:pause" then
+    togglePaused("device", targetId, false)
+  elseif actionId == "device:resume" then
+    togglePaused("device", targetId, true)
+  elseif actionId == "device:copy-id" and snapshot then
+    for _, device in snapshot.devicesList do
+      if device.id == targetId then
+        copyDeviceId(device)
+        break
+      end
+    end
+  end
+end
+
+-- ── Animation / tick checks ──────────────────────────────────────────────────
+
+local function hasRotatingSyncRow()
+  if not snapshot or not animationsEnabled() then
+    return false
+  end
+  if view == "folders" then
+    for _, folder in snapshot.folders do
+      local usesRing = folder.state == "syncing" and (folder.completion or -1) >= 0 and folder.completion < 100
+      if not usesRing and rowIcons.folder(folder) == "refresh" then
+        return true
+      end
+    end
+  elseif view == "devices" then
+    for _, device in snapshot.devicesList do
+      if deviceSyncing(device) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+local function needsFrameTick()
+  if not isOpen or not animationsEnabled() then
+    return false
+  end
+  return rescanSince ~= nil
+    or startingSince ~= nil
+    or pausePending ~= nil
+    or hasRotatingSyncRow()
+end
+
+local function needsTimeoutTick()
+  return isOpen and (rescanSince ~= nil or startingSince ~= nil or pausePending ~= nil)
+end
+
+local function checkTimeouts()
+  local now = noctalia.nowMs()
+  local changed = false
+  if rescanSince ~= nil and now - rescanSince >= RESCAN_TIMEOUT_MS then
+    rescanSince = nil
+    changed = true
+  end
+  if startingSince ~= nil and now - startingSince >= START_TIMEOUT_MS then
+    startingSince = nil
+    changed = true
+  end
+  if pausePending ~= nil and now - pausePending.since >= PAUSE_TIMEOUT_MS then
+    pausePending = nil
+    changed = true
+  end
+  return changed
+end
+
 -- ── Sections ─────────────────────────────────────────────────────────────────
+
+local function busyHourglassGlyph()
+  if animationsEnabled() then
+    return BUSY_GLYPHS[busyFrame]
+  end
+  return "hourglass"
+end
 
 local function header()
   local folder = selectedFolder()
   local device = selectedDevice()
   local selected = folder or device
   local state = snapshot and snapshot.state or "unconfigured"
-  -- The header's pause toggle targets whatever is on screen: the single
-  -- selected folder/device in a detail view (mirroring its own row's
-  -- pause/resume action), or a bulk pause-all/resume-all while browsing the
-  -- list, same as before.
+
+  local pauseTarget = folder and `folder:{folder.id}`
+    or device and `device:{device.id}`
+    or `bulk-{bulkPauseKind()}`
+  local isPauseBusy = pausePending ~= nil and pausePending.target == pauseTarget
+  local effectivePaused
+  if isPauseBusy then
+    effectivePaused = pausePending.expectedPaused
+  elseif folder then
+    effectivePaused = folder.paused
+  elseif device then
+    effectivePaused = device.paused
+  else
+    effectivePaused = bulkPaused()
+  end
+
   local pauseGlyph, pauseTooltip, pauseOnClick
   local pauseVisible = true
   if folder then
-    pauseGlyph = folder.paused and "player-play" or "player-pause"
-    pauseTooltip = folder.paused and tr("panel.folder-resume") or tr("panel.folder-pause")
+    pauseGlyph = isPauseBusy and busyHourglassGlyph() or (effectivePaused and "player-play" or "player-pause")
+    pauseTooltip = effectivePaused and tr("panel.folder-resume") or tr("panel.folder-pause")
     pauseOnClick = function()
       togglePaused("folder", folder.id, folder.paused)
     end
   elseif device then
-    -- You cannot pause yourself -- Syncthing's own web GUI has no such
-    -- control on "This Device" either.
     pauseVisible = not device.isSelf
-    pauseGlyph = device.paused and "player-play" or "player-pause"
-    pauseTooltip = device.paused and tr("panel.device-resume") or tr("panel.device-pause")
+    pauseGlyph = isPauseBusy and busyHourglassGlyph() or (effectivePaused and "player-play" or "player-pause")
+    pauseTooltip = effectivePaused and tr("panel.device-resume") or tr("panel.device-pause")
     pauseOnClick = function()
       togglePaused("device", device.id, device.paused)
     end
   else
-    local paused = bulkPaused()
-    pauseGlyph = paused and "player-play" or "player-pause"
-    pauseTooltip = bulkPauseLabel(paused)
-    pauseOnClick = paused and onResumeAll or onPauseAll
+    pauseGlyph = isPauseBusy and busyHourglassGlyph() or (effectivePaused and "player-play" or "player-pause")
+    pauseTooltip = bulkPauseLabel(effectivePaused)
+    pauseOnClick = effectivePaused and onResumeAll or onPauseAll
   end
-  -- Same idea as the pause toggle: the header's primary link button opens
-  -- this folder in the file manager while its detail view is open, since
-  -- that action lives nowhere else once the row's own copy moved here, and
-  -- falls back to the app-wide "open web GUI" action on the list views. The
-  -- device detail view has no equivalent per-device action, so it hides
-  -- entirely there instead of showing the unrelated app-wide GUI link.
+
   local primaryGlyph, primaryTooltip, primaryVisible, primaryOnClick
   if folder then
     primaryGlyph = "folder"
     primaryTooltip = tr("panel.open-folder")
-    primaryVisible = true
+    primaryVisible = folder.path ~= ""
     primaryOnClick = function()
       sendCmd("open_folder", folder.id)
     end
@@ -251,79 +459,99 @@ local function header()
     primaryVisible = snapshot ~= nil and snapshot.sources.resolvedUrl ~= ""
     primaryOnClick = onOpenGui
   end
+
   local title = folder and folder.label or device and device.name or tr("panel.title")
   local subtitle = folder and folderStateText(folder)
     or device and (device.isSelf and tr("device.this-device") or deviceStateText(device))
     or (state == "syncing" and statusSummary())
     or tr(`state.{state}`)
-  local leading = selected and ui.button({
-    glyph = "chevron-left",
+
+  local dSyncing = device and deviceSyncing(device) or false
+  local dState = device and deviceState(device) or nil
+  local subtitleState = folder and folder.state or dState or state
+
+  local headerChildren = {}
+  if selected then
+    table.insert(headerChildren, ui.button({
+      glyph = "chevron-left",
+      variant = "ghost",
+      controlSize = "sm",
+      tooltip = tr("panel.back"),
+      onClick = "onBack",
+    }))
+    if folder then
+      table.insert(headerChildren, ui.glyph({
+        name = "folder",
+        size = 34,
+        color = stateColors.get(folder.state),
+      }))
+    elseif device then
+      table.insert(headerChildren, ui.glyph({
+        name = "devices-pc",
+        size = 34,
+        color = rowIcons.deviceColor(device, stateColors.get(dState), dSyncing),
+      }))
+    end
+  else
+    table.insert(headerChildren, ui.image({
+      path = statusIcon.path(state),
+      width = 34,
+      height = 34,
+      fit = "contain",
+    }))
+  end
+
+  table.insert(headerChildren, ui.column({ gap = 0, flexGrow = 1 }, {
+    ui.label({ text = title, fontSize = 16, fontWeight = "bold", maxLines = 1 }),
+    ui.label({ text = subtitle, fontSize = 12, color = stateColors.get(subtitleState), maxLines = 1 }),
+  }))
+  table.insert(headerChildren, ui.button({
+    glyph = primaryGlyph,
     variant = "ghost",
     controlSize = "sm",
-    tooltip = tr("panel.back"),
-    onClick = "onBack",
-  }) or ui.image({
-    path = statusIcon.path(state),
-    width = 34,
-    height = 34,
-    fit = "contain",
-  })
-  return ui.row({ gap = 8, align = "center" }, {
-    leading,
-    folder and ui.glyph({
-      name = "folder",
-      size = 34,
-      color = stateColors.get(folder.state),
-    }) or device and ui.glyph({
-      name = "devices-pc",
-      size = 34,
-      color = rowIcons.deviceColor(device, stateColors.get(device.connected and "idle" or "error")),
-    }) or ui.box({ width = 0, height = 0 }),
-    ui.column({ gap = 0, flexGrow = 1 }, {
-      ui.label({ text = title, fontSize = 16, fontWeight = "bold", maxLines = 1 }),
-      ui.label({ text = subtitle, fontSize = 12, color = stateColors.get(selected and selected.state or state), maxLines = 1 }),
-    }),
-    ui.button({
-      glyph = primaryGlyph,
-      variant = "ghost",
-      controlSize = "sm",
-      enabled = true,
-      tooltip = primaryTooltip,
-      visible = primaryVisible,
-      onClick = primaryOnClick,
-    }),
-    ui.button({
-      glyph = rescanSince ~= nil and BUSY_GLYPHS[busyFrame] or "refresh",
-      variant = "ghost",
-      controlSize = "sm",
-      enabled = folder ~= nil and not folder.paused and rescanSince == nil,
-      tooltip = tr("panel.folder-rescan"),
-      visible = folder ~= nil,
-      onClick = function()
-        rescanSince = noctalia.nowMs()
-        render()
-        sendCmd("folder_rescan_details", folder.id)
-      end,
-    }),
-    ui.button({
-      glyph = pauseGlyph,
-      variant = "ghost",
-      controlSize = "sm",
-      enabled = true,
-      tooltip = pauseTooltip,
-      visible = pauseVisible,
-      onClick = pauseOnClick,
-    }),
-    ui.button({
-      glyph = "settings",
-      variant = "ghost",
-      controlSize = "sm",
-      enabled = true,
-      tooltip = tr("panel.open-settings"),
-      visible = not selected,
-      onClick = "onSettings",
-    }),
-  })
+    enabled = true,
+    tooltip = primaryTooltip,
+    visible = primaryVisible,
+    onClick = primaryOnClick,
+  }))
+  table.insert(headerChildren, ui.button({
+    glyph = (rescanSince ~= nil and animationsEnabled())
+      and ui.glyph({ name = "refresh", rotation = spinAngle })
+      or "refresh",
+    variant = "ghost",
+    controlSize = "sm",
+    enabled = folder ~= nil and not folder.paused and rescanSince == nil,
+    tooltip = tr("panel.folder-rescan"),
+    visible = folder ~= nil,
+    onClick = function()
+      if rescanSince ~= nil then
+        return
+      end
+      rescanSince = noctalia.nowMs()
+      render()
+      sendCmd("folder_rescan_details", folder.id)
+    end,
+  }))
+  table.insert(headerChildren, ui.button({
+    glyph = pauseGlyph,
+    variant = "ghost",
+    controlSize = "sm",
+    enabled = pausePending == nil,
+    tooltip = pauseTooltip,
+    visible = pauseVisible,
+    onClick = pauseOnClick,
+  }))
+  table.insert(headerChildren, ui.button({
+    glyph = "settings",
+    variant = "ghost",
+    controlSize = "sm",
+    enabled = true,
+    tooltip = tr("panel.open-settings"),
+    visible = not selected,
+    onClick = "onSettings",
+  }))
+
+  return ui.row({ gap = 8, align = "center" }, headerChildren)
 end
 
 local function formatRate(bytesPerSec)
@@ -334,8 +562,6 @@ local function formatRate(bytesPerSec)
 end
 
 local function ratesLabel()
-  -- Always returns a node (an invisible one when idle): a nil in the middle of
-  -- a children array literal would truncate the siblings after it.
   local down = snapshot and formatRate(snapshot.rateIn or 0) or nil
   local up = snapshot and formatRate(snapshot.rateOut or 0) or nil
   return ui.label({
@@ -346,11 +572,6 @@ local function ratesLabel()
   })
 end
 
--- Syncthing's raw states that say more than the coarse "syncing" they all map
--- to, and that the row's glyph already distinguishes (magnifier for a scan,
--- hourglass while preparing, and so on). Keeping the wording in step with the
--- glyph is what stops a scanning folder from reading "Syncing" next to a
--- magnifier.
 local RAW_STATE_LABELS = {
   ["scanning"] = "state.scanning",
   ["sync-preparing"] = "state.sync-preparing",
@@ -380,28 +601,47 @@ local function tabs()
   local folderCount = snapshot and snapshot.totals.monitoredFolders or 0
   local connected = snapshot and snapshot.devices.connected or 0
   local configured = snapshot and snapshot.devices.configured or 0
-  return ui.row({ gap = 6 }, {
-    ui.button({
-      text = `{tr("panel.tab-folders")} ({folderCount})`,
-      glyph = "folder",
-      variant = view == "folders" and "secondary" or "ghost",
-      controlSize = "sm",
-      flexGrow = 1,
-      onClick = "onTabFolders",
-    }),
-    ui.button({
-      text = `{tr("panel.tab-devices")} ({connected}/{configured})`,
-      glyph = "devices-pc",
-      variant = view == "devices" and "secondary" or "ghost",
-      controlSize = "sm",
-      flexGrow = 1,
-      onClick = "onTabDevices",
-    }),
+  return ui.segmented({
+    options = {
+      {
+        label = `{tr("panel.tab-folders")} ({folderCount})`,
+        value = "folders",
+        glyph = "folder",
+      },
+      {
+        label = `{tr("panel.tab-devices")} ({connected}/{configured})`,
+        value = "devices",
+        glyph = "devices-pc",
+      },
+    },
+    selectedIndex = view == "devices" and 1 or 0,
+    onChange = "onTabChanged",
   })
 end
 
 local function folderRow(folder)
   local color = stateColors.get(folder.state)
+  local usesRing = folder.state == "syncing" and (folder.completion or -1) >= 0 and folder.completion < 100
+  local statusGlyphName = rowIcons.folder(folder)
+  local statusIndicator
+  if usesRing then
+    statusIndicator = ui.ring({
+      progress = math.clamp(folder.completion / 100, 0, 1),
+      fill = color,
+      track = "outline_variant/0.4",
+      thickness = 2.5,
+      width = 18,
+      height = 18,
+    })
+  else
+    statusIndicator = ui.glyph({
+      name = statusGlyphName,
+      size = 18,
+      color = folder.state == "idle" and rowIcons.CHECK_COLOR or color,
+      rotation = (statusGlyphName == "refresh" and animationsEnabled()) and spinAngle or nil,
+    })
+  end
+
   return ui.row({
     key = `folder-{folder.id}`,
     gap = 8,
@@ -416,8 +656,6 @@ local function folderRow(folder)
     ui.glyph({ name = "folder", size = 20, color = "on_surface/0.5" }),
     ui.column({ gap = 2, flexGrow = 1 }, {
       ui.label({ text = folder.label, fontWeight = "bold", fontSize = 13, maxLines = 1 }),
-      -- The status glyph is a tooltip-carrying button and so has no color of
-      -- its own; the state line carries the state color instead.
       ui.label({
         text = folderStateText(folder),
         fontSize = 10,
@@ -425,32 +663,36 @@ local function folderRow(folder)
         maxLines = 1,
       }),
       ui.progress({
-        progress = folder.completion / 100,
+        progress = math.clamp((folder.completion or 0) / 100, 0, 1),
         height = 3,
-        fill = "secondary",
+        fill = color,
         visible = folder.state == "syncing",
       }),
     }),
-    -- Status indicator on the right, where Syncthing's web GUI puts it. Only
-    -- ui.button carries a tooltip, so the indicator is a click-less ghost
-    -- button rather than a bare ui.glyph.
-    ui.button({
-      glyph = rowIcons.folder(folder),
-      variant = "ghost",
-      glyphSize = 18,
+    ui.row({
       width = 26,
       height = 26,
-      color = folder.state == "idle" and rowIcons.CHECK_COLOR or color,
+      align = "center",
+      justify = "center",
       tooltip = folderStateText(folder),
-      -- A button with no callback at all keeps its input area disabled, and a
-      -- disabled input area never hovers — so the tooltip would never show.
-      onHover = noop,
+    }, { statusIndicator }),
+    ui.button({
+      glyph = "chevron-right",
+      variant = "ghost",
+      width = 24,
+      height = 24,
+      glyphSize = 15,
+      tooltip = tr("panel.row-menu-hint"),
+      onClick = function()
+        openFolderDetails(folder)
+      end,
+      onRightClick = function()
+        openFolderContextMenu(folder)
+      end,
     }),
   })
 end
 
--- Plain-language device state, used both by the row subtitle and as the
--- hover text on its status glyph.
 deviceStateText = function(device)
   if device.paused then
     return tr("device.paused")
@@ -467,9 +709,6 @@ local function folderHasDevice(folder, deviceId)
   return false
 end
 
--- Hover text for the device row's status glyph specifically: unlike the row
--- subtitle (plain connected/disconnected/paused), the glyph also distinguishes
--- "Up to Date" from "Syncing" once connected.
 local function deviceSyncStatusText(device, syncing)
   if device.paused then
     return tr("device.paused")
@@ -481,15 +720,8 @@ local function deviceSyncStatusText(device, syncing)
 end
 
 local function deviceRow(device)
-  -- device.completion/needItems come from the service's per-device
-  -- /rest/db/completion poll (see fetchDeviceCompletions in service.luau) —
-  -- real per-device state, not a proxy off this host's own folder status.
-  local syncing = device.connected and not device.paused and (device.completion or 100) < 100
-  -- A device that is simply not connected reads as a problem, so it takes the
-  -- error color (the `on_error` role is the ink for an error-*filled* surface —
-  -- near-black in a dark palette — and would be unreadable here).
-  local color = device.paused and stateColors.get("paused")
-    or (device.connected and stateColors.get(syncing and "syncing" or "idle") or stateColors.get("error"))
+  local syncing = deviceSyncing(device)
+  local color = stateColors.get(deviceState(device))
   local subtitle = deviceStateText(device)
   if device.connected and not device.paused and device.address ~= "" then
     subtitle = device.address
@@ -497,6 +729,7 @@ local function deviceRow(device)
   if device.isSelf then
     subtitle = tr("device.this-device")
   end
+  local stateGlyph = rowIcons.device(device, syncing)
   return ui.row({
     key = `device-{device.shortId}`,
     gap = 8,
@@ -528,37 +761,48 @@ local function deviceRow(device)
         maxLines = 1,
       }),
     }),
-    -- State glyph plus connection-type meter, the same pair (and order) the
-    -- web GUI shows at the right edge of a device row.
     ui.row({ gap = 0, align = "center" }, {
-      ui.button({
-        glyph = rowIcons.device(device, syncing),
-        variant = "ghost",
-        glyphSize = 18,
+      ui.row({
         width = 26,
         height = 26,
-        color = rowIcons.deviceColor(device, color, syncing),
+        align = "center",
+        justify = "center",
         tooltip = deviceSyncStatusText(device, syncing),
-        -- See folderRow: no callback means no hover means no tooltip.
-        onHover = noop,
+      }, {
+        ui.glyph({
+          name = stateGlyph,
+          size = 18,
+          color = rowIcons.deviceColor(device, color, syncing),
+          rotation = (stateGlyph == "refresh" and animationsEnabled()) and spinAngle or nil,
+        }),
       }),
-      ui.button({
-        -- No connection-type meter for yourself: connType is always empty,
-        -- and rowIcons.signal()/connKind() would otherwise fall back to a
-        -- misleading "3-bar WAN" default. A "home" glyph in its place keeps
-        -- this button's slot (and so the row's icon alignment) the same
-        -- across every device row instead of just hiding it.
-        glyph = device.isSelf and "home" or rowIcons.signal(device),
-        variant = "ghost",
-        glyphSize = 18,
+      ui.row({
         width = 26,
         height = 26,
-        -- Same color a connected remote's meter would use -- "This device"
-        -- is trivially always connected, so it takes the same branch.
-        color = (device.connected and not device.paused) and color or "on_surface/0.35",
+        align = "center",
+        justify = "center",
         tooltip = device.isSelf and tr("device.this-device") or tr(`device.conn-{rowIcons.connKind(device)}`),
-        onHover = noop,
+      }, {
+        ui.glyph({
+          name = device.isSelf and "home" or rowIcons.signal(device),
+          size = 18,
+          color = (device.connected and not device.paused) and color or "on_surface/0.35",
+        }),
       }),
+    }),
+    ui.button({
+      glyph = "chevron-right",
+      variant = "ghost",
+      width = 24,
+      height = 24,
+      glyphSize = 15,
+      tooltip = tr("panel.row-menu-hint"),
+      onClick = function()
+        openDeviceDetails(device)
+      end,
+      onRightClick = function()
+        openDeviceContextMenu(device)
+      end,
     }),
   })
 end
@@ -570,31 +814,30 @@ local function infoStat(value, label)
   })
 end
 
--- Match the OBS panel's recovery prompt: when the local Syncthing GUI cannot
--- be reached, none of the normal panel controls are useful. Keep the header
--- for status/settings and replace the rest of the panel with one clear action.
 local function offlinePrompt()
+  local starting = startingSince ~= nil
   return ui.column({ key = "st-offline-prompt", gap = 10, paddingV = 12, align = "center", justify = "center" }, {
     ui.glyph({ name = "cloud-off", size = 32, color = "on_surface_variant" }),
     ui.button({
       key = "st-start-button",
-      text = tr("panel.start_syncthing"),
-      glyph = "player-play",
+      text = starting and tr("panel.starting_syncthing") or tr("panel.start_syncthing"),
+      glyph = starting and busyHourglassGlyph() or "player-play",
       variant = "primary",
+      enabled = not starting,
       width = 240,
       height = 56,
       onClick = function()
+        if startingSince ~= nil then
+          return
+        end
+        startingSince = noctalia.nowMs()
+        render()
         sendCmd("start")
       end,
     }),
   })
 end
 
--- Empty-state hints ("No folder errors.", "No shared folders.", ...) lean on
--- an italic face to read as an aside rather than a data row. Noctalia's
--- ui.label has no italic style of its own, so italic_font_family (a
--- fontconfig alias that pins slant=italic, same trick as the timewarrior
--- plugin) is what actually slants it; empty keeps the shell font.
 local function hintLabel(text)
   local label = { text = text, fontSize = 11, color = "on_surface/0.6" }
   local family = noctalia.getConfig("italic_font_family")
@@ -620,8 +863,15 @@ local function detailSection(title, rows, emptyText, glyph)
   return ui.column({ gap = 5, padding = 8, fill = "surface_container/0.5", radius = 8 }, children)
 end
 
-local function detailFileRow(name, subtitle, color)
-  return ui.column({ gap = 1, padding = 6, fill = "surface/0.35", radius = 6 }, {
+local function detailFileRow(name, subtitle, color, revealTarget)
+  local props = { gap = 1, padding = 6, fill = "surface/0.35", radius = 6 }
+  if revealTarget ~= nil then
+    props.tooltip = tr("panel.reveal-file")
+    props.onClick = function()
+      noctalia.revealPath(revealTarget)
+    end
+  end
+  return ui.column(props, {
     ui.label({ text = name, fontSize = 11, maxLines = 2, color = color }),
     ui.label({ text = subtitle, fontSize = 10, color = "on_surface/0.6", maxLines = 2, visible = subtitle ~= "" }),
   })
@@ -661,39 +911,31 @@ local function changeGlyph(action)
   return "file"
 end
 
--- Matches the ha plugin's activityCard day grouping (panel.luau there), not
--- localized there either -- keeping parity rather than half-translating it.
+-- DST-safe local calendar day comparison: anchor to local noon so a 23h or
+-- 25h DST transition day never skips or duplicates yesterday.
 local function changeDayLabel(date)
   if not date then
     return ""
   end
-  local today = os.date("%Y-%m-%d")
+  local nowTable = os.date("*t")
+  local todayEpoch = os.time({ year = nowTable.year, month = nowTable.month, day = nowTable.day, hour = 12, min = 0, sec = 0 })
+  local today = noctalia.formatTime("%Y-%m-%d", todayEpoch)
   if date == today then
-    return "Today"
+    return tr("panel.today")
   end
-  local yesterday = os.date("%Y-%m-%d", os.time() - 24 * 60 * 60)
+  local yesterdayEpoch = os.time({ year = nowTable.year, month = nowTable.month, day = nowTable.day - 1, hour = 12, min = 0, sec = 0 })
+  local yesterday = noctalia.formatTime("%Y-%m-%d", yesterdayEpoch)
   if date == yesterday then
-    return "Yesterday"
+    return tr("panel.yesterday")
   end
   return date
 end
 
--- "remote" reads as the more notable case (someone/something else touched
--- this folder); "local" stays the same muted gray as the separator dot,
--- since it's the unremarkable default. A fixed cyan rather than a theme role
--- — "secondary" is already the action color for "modified" (changeColor
--- above), and a remote-modified row would otherwise show the same color
--- twice for two unrelated facts. Palette-independent on purpose, same as
--- row_icons.luau's CHECK_COLOR/POWER_COLOR.
 local function sourceColor(source)
   return source == "remote" and "#22D3EE" or "on_surface/0.6"
 end
 
--- One timeline row: an icon-in-rail on the left (connected to the next row by
--- a vertical line, same construction as the ha plugin's activityEntry), path
--- + action/source in the middle, time on the right. Returns the row's date
--- too so the caller can group consecutive same-day entries under one label.
-local function changeEntry(item, isLast)
+local function changeEntry(item, isLast, folderPath)
   local date, time = splitTimestamp(item.time)
   local action = item.action ~= "" and item.action or item.source
   local color = changeColor(action)
@@ -705,9 +947,17 @@ local function changeEntry(item, isLast)
   if not isLast then
     table.insert(rail, ui.box({ width = 2, height = 10, flexGrow = 1, fill = "outline_variant/0.55" }))
   end
+  local revealTarget = joinFolderPath(folderPath, item.path)
+  local rowProps = { align = "stretch", gap = 8 }
+  if revealTarget ~= nil then
+    rowProps.tooltip = tr("panel.reveal-file")
+    rowProps.onClick = function()
+      noctalia.revealPath(revealTarget)
+    end
+  end
   return {
     date = date,
-    row = ui.row({ align = "stretch", gap = 8 }, {
+    row = ui.row(rowProps, {
       ui.column({ width = 14, align = "center", gap = 4, paddingV = 3 }, rail),
       ui.column({ flexGrow = 1, gap = 1, paddingV = 3 }, {
         ui.row({ align = "start", gap = 8 }, {
@@ -752,9 +1002,7 @@ local function folderDetailsView()
   if folder.detail ~= "" then
     table.insert(children, ui.label({ text = folder.detail, fontSize = 11, color = stateColors.get("error"), maxLines = 3 }))
   end
-  if folderDetailLoading then
-    table.insert(children, ui.label({ text = tr("panel.folder-loading"), fontSize = 11, color = "on_surface/0.6" }))
-  elseif not folderDetail then
+  if folderDetailLoading or not folderDetail then
     table.insert(children, ui.label({ text = tr("panel.folder-loading"), fontSize = 11, color = "on_surface/0.6" }))
   else
     if folderDetail.error ~= "" then
@@ -763,13 +1011,13 @@ local function folderDetailsView()
 
     local errors = {}
     for _, item in (folderDetail.errors or {}) do
-      table.insert(errors, detailFileRow(item.path, item.message, "error/0.9"))
+      table.insert(errors, detailFileRow(item.path, item.message, "error/0.9", joinFolderPath(folder.path, item.path)))
     end
     table.insert(children, detailSection(tr("panel.folder-errors"), errors, tr("panel.folder-no-errors"), "alert-triangle"))
 
     local conflicts = {}
     for _, path in (folderDetail.conflicts or {}) do
-      table.insert(conflicts, detailFileRow(path, tr("panel.folder-conflict"), "error/0.9"))
+      table.insert(conflicts, detailFileRow(path, tr("panel.folder-conflict"), "error/0.9", joinFolderPath(folder.path, path)))
     end
     if #conflicts > 0 then
       table.insert(children, detailSection(tr("panel.folder-conflicts"), conflicts, nil, "alert-circle"))
@@ -781,7 +1029,7 @@ local function folderDetailsView()
       if item.modified ~= "" then
         subtitle = `{subtitle} · {shortTimestamp(item.modified)}`
       end
-      table.insert(pending, detailFileRow(item.name, subtitle, "secondary"))
+      table.insert(pending, detailFileRow(item.name, subtitle, "secondary", joinFolderPath(folder.path, item.name)))
     end
     table.insert(children, detailSection(tr("panel.folder-pending-files"), pending, tr("panel.folder-no-pending"), "download"))
 
@@ -789,7 +1037,7 @@ local function folderDetailsView()
     local changeItems = folderDetail.changes or {}
     local previousDate = nil
     for index, item in changeItems do
-      local entry = changeEntry(item, index == #changeItems)
+      local entry = changeEntry(item, index == #changeItems, folder.path)
       if entry.date ~= previousDate then
         table.insert(changes, ui.label({
           text = changeDayLabel(entry.date),
@@ -833,12 +1081,8 @@ local function deviceDetailsView()
       ui.label({
         text = device.isSelf and tr("device.this-device") or deviceStateText(device),
         fontSize = 11,
-        color = stateColors.get(device.paused and "paused" or (device.connected and "idle" or "error")),
+        color = stateColors.get(deviceState(device)),
       }),
-      -- Connection type ("Direct connection", "Relayed", ...) is meaningless
-      -- for yourself -- connType is always empty, so this would otherwise
-      -- just repeat the "This device"/"Connected" line above via the
-      -- "unknown" fallback in rowIcons.connKind().
       ui.label({ text = connection, fontSize = 11, color = "on_surface/0.7", visible = not device.isSelf }),
       ui.label({ text = device.address ~= "" and device.address or tr("panel.device-no-address"), fontSize = 11, color = "on_surface/0.7" }),
       ui.label({ text = device.version ~= "" and device.version or tr("panel.device-no-version"), fontSize = 11, color = "on_surface/0.7" }),
@@ -856,6 +1100,9 @@ local function deviceDetailsView()
         tooltip = tr("panel.folder-details"),
         onClick = function()
           openFolderDetails(folder)
+        end,
+        onRightClick = function()
+          openFolderContextMenu(folder)
         end,
       }))
     end
@@ -914,10 +1161,6 @@ render = function()
       text = statusSummary(),
       fontSize = 12,
       color = "on_surface/0.8",
-      -- Pure repetition while idle: the header already names the state and the
-      -- tiles already show the device count. While syncing, the header carries
-      -- the folder count. Every other state says something the rest of the
-      -- panel does not.
       visible = not snapshot or (snapshot.state ~= "idle" and snapshot.state ~= "syncing"),
     }))
     table.insert(children, tabs())
@@ -926,20 +1169,32 @@ render = function()
   if not offline then
     table.insert(children, ratesLabel())
   end
-  panel.setNeedsFrameTick(rescanSince ~= nil)
+  panel.setNeedsFrameTick(needsFrameTick())
+  panel.setWantsSecondTicks(needsTimeoutTick())
   panel.render(ui.column({ gap = 10, padding = PANEL_PADDING, flexGrow = 1 }, children))
 end
 
 -- ── Lifecycle & callbacks ────────────────────────────────────────────────────
 
-noctalia.state.watch("st.snapshot", function(encoded)
-  snapshot = encoded and noctalia.json.decode(encoded) or nil
+noctalia.state.watch("st.snapshot", function(val)
+  if not isOpen then
+    return
+  end
+  snapshot = type(val) == "table" and val or nil
+  if startingSince ~= nil and snapshot and snapshot.state ~= "offline" then
+    startingSince = nil
+  end
+  if pauseConfirmedBySnapshot(snapshot) then
+    pausePending = nil
+  end
   render()
 end)
 
-noctalia.state.watch("st.folder-detail", function(encoded)
-  local detail = encoded and noctalia.json.decode(encoded) or nil
-  if detail and detail.folderId == selectedFolderId then
+noctalia.state.watch("st.folder-detail", function(detail)
+  if not isOpen then
+    return
+  end
+  if type(detail) == "table" and detail.folderId == selectedFolderId then
     folderDetail = detail
     folderDetailLoading = false
     rescanSince = nil
@@ -947,48 +1202,99 @@ noctalia.state.watch("st.folder-detail", function(encoded)
   end
 end)
 
-noctalia.state.watch("st.device-qr", function(encoded)
-  local qr = encoded and noctalia.json.decode(encoded) or nil
-  if qr and qr.deviceId == selectedDeviceId then
+noctalia.state.watch("st.device-qr", function(qr)
+  if not isOpen then
+    return
+  end
+  if type(qr) == "table" and qr.deviceId == selectedDeviceId then
     deviceQr = qr
     deviceQrLoading = false
     render()
   end
 end)
 
+noctalia.state.watch("st.action", function(ev)
+  if not isOpen or type(ev) ~= "table" then
+    return
+  end
+  local changed = false
+  if ev.action == "start" and ev.ok == false and startingSince ~= nil then
+    startingSince = nil
+    changed = true
+  end
+  if ev.ok == false and pausePending ~= nil then
+    pausePending = nil
+    changed = true
+  end
+  if ev.action == "folder_rescan_details" and ev.ok == false and rescanSince ~= nil then
+    rescanSince = nil
+    changed = true
+  end
+  if changed then
+    render()
+  end
+end)
+
 function onOpen(_context)
   isOpen = true
-  local encoded = noctalia.state.get("st.snapshot")
-  snapshot = encoded and noctalia.json.decode(encoded) or nil
+  local snap = noctalia.state.get("st.snapshot")
+  snapshot = type(snap) == "table" and snap or nil
+  startingSince = nil
+  pausePending = nil
+  rescanSince = nil
   render()
   sendCmd("refresh")
 end
 
+function onConfigChanged()
+  render()
+end
+
+function update()
+  if not isOpen then
+    panel.setWantsSecondTicks(false)
+    return
+  end
+  if checkTimeouts() then
+    render()
+  end
+end
+
 function onFrameTick(deltaMs)
-  if rescanSince == nil or not isOpen then
-    rescanSince = nil
+  if not needsFrameTick() then
     panel.setNeedsFrameTick(false)
     return
   end
-  local changed = false
-  if noctalia.nowMs() - rescanSince >= RESCAN_TIMEOUT_MS then
-    rescanSince = nil
-    changed = true
+  local changed = checkTimeouts()
+  local elapsed = tonumber(deltaMs) or SPIN_INTERVAL_MS
+  if rescanSince ~= nil or hasRotatingSyncRow() then
+    spinElapsedMs += elapsed
+    if spinElapsedMs >= SPIN_INTERVAL_MS then
+      spinElapsedMs = spinElapsedMs % SPIN_INTERVAL_MS
+      spinAngle = (spinAngle + SPIN_STEP_DEG) % 360
+      changed = true
+    end
   end
-  busyElapsedMs += tonumber(deltaMs) or BUSY_INTERVAL_MS
-  if busyElapsedMs >= BUSY_INTERVAL_MS then
-    busyElapsedMs = busyElapsedMs % BUSY_INTERVAL_MS
-    busyFrame = busyFrame % #BUSY_GLYPHS + 1
-    changed = true
+  if startingSince ~= nil or pausePending ~= nil then
+    busyElapsedMs += elapsed
+    if busyElapsedMs >= BUSY_INTERVAL_MS then
+      busyElapsedMs = busyElapsedMs % BUSY_INTERVAL_MS
+      busyFrame = busyFrame % #BUSY_GLYPHS + 1
+      changed = true
+    end
   end
-  -- The glyph only changes every BUSY_INTERVAL_MS; skip the frames between.
-  if changed then render() end
+  if changed then
+    render()
+  end
 end
 
 function onClose()
   isOpen = false
   rescanSince = nil
+  startingSince = nil
+  pausePending = nil
   panel.setNeedsFrameTick(false)
+  panel.setWantsSecondTicks(false)
   view = "folders"
   selectedFolderId = nil
   selectedDeviceId = nil
@@ -996,10 +1302,6 @@ function onClose()
   folderDetailLoading = false
   deviceQr = nil
   deviceQrLoading = false
-end
-
-function onRefresh()
-  sendCmd("refresh")
 end
 
 function onOpenGui()
@@ -1011,28 +1313,43 @@ function onSettings()
 end
 
 function onPauseAll()
-  sendCmd(bulkPauseKind() == "folders" and "pause_all_folders" or "pause_all_devices")
+  if pausePending ~= nil then
+    return
+  end
+  local kind = bulkPauseKind()
+  pausePending = {
+    target = `bulk-{kind}`,
+    expectedPaused = true,
+    since = noctalia.nowMs(),
+  }
+  render()
+  sendCmd(kind == "folders" and "pause_all_folders" or "pause_all_devices")
 end
 
 function onResumeAll()
-  sendCmd(bulkPauseKind() == "folders" and "resume_all_folders" or "resume_all_devices")
-end
-
-function onTabFolders()
-  view = "folders"
-  selectedFolderId = nil
-  selectedDeviceId = nil
-  deviceQr = nil
-  deviceQrLoading = false
+  if pausePending ~= nil then
+    return
+  end
+  local kind = bulkPauseKind()
+  pausePending = {
+    target = `bulk-{kind}`,
+    expectedPaused = false,
+    since = noctalia.nowMs(),
+  }
   render()
+  sendCmd(kind == "folders" and "resume_all_folders" or "resume_all_devices")
 end
 
-function onTabDevices()
-  view = "devices"
+function onTabChanged(_index, value)
+  if value ~= "folders" and value ~= "devices" then
+    return
+  end
+  view = value
   selectedFolderId = nil
   selectedDeviceId = nil
   deviceQr = nil
   deviceQrLoading = false
+  rescanSince = nil
   render()
 end
 
@@ -1044,5 +1361,6 @@ function onBack()
   folderDetailLoading = false
   deviceQr = nil
   deviceQrLoading = false
+  rescanSince = nil
   render()
 end

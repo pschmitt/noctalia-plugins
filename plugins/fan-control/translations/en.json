@@ -12,17 +12,13 @@
   "panel": {
     "auto": "Auto",
     "balanced": "Balanced",
-    "fan_rpm": "Fan {index}: {rpm} RPM",
-    "fan_speed": "Fan speed",
     "full": "Full blast",
-    "load_graph": "Load average (1 min)",
     "load_average": "Load average",
     "manual": "Manual",
+    "open_settings": "Plugin settings",
     "performance": "Performance",
     "power_profile": "Power-profile controlled",
     "power_saver": "Power saver",
-    "rpm_graph": "Fan speed",
-    "temp_graph": "Temperature",
     "title": "Fan control",
     "unavailable": "No supported fan control found (thinkpad_acpi or a known hwmon chip). See the plugin README."
   },
@@ -51,6 +47,14 @@
     },
     "action_scroll_up": {
       "label": "Scroll up"
+    },
+    "alt_mode": {
+      "description": "For firmware or power-profile-controlled hosts where PWM writes have no effect. Keeps RPM/temperature reporting and controls power-profiles-daemon instead of direct PWM writes.",
+      "label": "Alternate mode (power-profile controlled)"
+    },
+    "animations_enabled": {
+      "description": "Rotate the fan icon in the panel header proportionally to fan RPM.",
+      "label": "Enable animations"
     },
     "auto_color": {
       "description": "Color while in Auto mode (color_trigger = Mode). Empty uses the theme's neutral color.",
@@ -94,21 +98,17 @@
       "description": "Tint the bar text according to \"Color by\" below",
       "label": "Colorize text"
     },
-    "alt_mode": {
-      "description": "For firmware or power-profile-controlled hosts where PWM writes have no effect. Keeps RPM/temperature reporting and controls power-profiles-daemon instead of direct PWM writes.",
-      "label": "Alternate mode (power-profile controlled)"
-    },
     "full_color": {
       "description": "Color while at Full blast. Empty uses the theme's error color.",
       "label": "Full-blast color"
     },
-    "load_high_color": {
-      "description": "Color for each load-average value above the CPU count. Empty uses the theme's error color.",
-      "label": "High load color"
-    },
     "hwmon_name": {
       "description": "Extra hwmon chip name to also treat as a controllable fan (matches /sys/class/hwmon/hwmon*/name), on top of the built-in dell_smm and gpdfan. Leave empty unless auto-detection misses your hardware.",
       "label": "Extra hwmon chip name"
+    },
+    "load_high_color": {
+      "description": "Color for each load-average value above the CPU count. Empty uses the theme's error color.",
+      "label": "High load color"
     },
     "manual_color": {
       "description": "Color while at a manual speed (color_trigger = Mode). Empty uses the theme's accent color.",
@@ -159,7 +159,7 @@
       "label": "High temperature threshold (°C)"
     },
     "temp_threshold_low": {
-      "description": "Temperature (°C) below which the low-temperature color applies",
+      "description": "Temperature (°C) below which the low temperature threshold applies",
       "label": "Low temperature threshold (°C)"
     },
     "thermal_zone": {

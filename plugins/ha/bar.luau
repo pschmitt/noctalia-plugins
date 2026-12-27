@@ -1,19 +1,42 @@
 --!nonstrict
 
 local shared = require("./shared.luau")
-local entities = noctalia.state.get("ha.entities") or {}
-local sections = noctalia.state.get("ha.sections") or {}
-local barItems = noctalia.state.get("ha.bar_items") or {}
-local barConfig = noctalia.state.get("ha.bar_config") or {}
-local barIcon = noctalia.state.get("ha.bar_icon")
-local errorMessage = noctalia.state.get("ha.error") or ""
-local barTargetEntity = noctalia.state.get("ha.bar_target")
-local barActions = noctalia.state.get("ha.bar_actions") or {}
-local animationFrame = 0
-local ANIMATION_FRAME_COUNT = 24
-local ANIMATION_FRAME_INTERVAL_MS = 30
-local IDLE_UPDATE_INTERVAL_MS = 30000
+
+local entities = {}
+local sections = {}
+local barItems = {}
+local barConfig = {}
+local barIcon = nil
+local errorMessage = ""
+local barTargetEntity = nil
+local barActions = {}
+
+local function applyLayout(layout)
+  if type(layout) ~= "table" then return end
+  sections = type(layout.sections) == "table" and layout.sections or {}
+  barConfig = type(layout.bar_config) == "table" and layout.bar_config or {}
+  barIcon = type(layout.bar_icon) == "string" and layout.bar_icon or nil
+  barTargetEntity = type(layout.bar_target) == "string" and layout.bar_target or nil
+  barActions = type(layout.bar_actions) == "table" and layout.bar_actions or {}
+end
+
+local function applyStatus(status)
+  if type(status) ~= "table" then return end
+  entities = type(status.entities) == "table" and status.entities or {}
+  barItems = type(status.bar_items) == "table" and status.bar_items or {}
+  errorMessage = type(status.error) == "string" and status.error or ""
+end
+
+applyLayout(noctalia.state.get("ha.layout"))
+applyStatus(noctalia.state.get("ha.status"))
+
+local animationAngle = 0
+local ANIMATION_STEP_DEG = 20
+local ANIMATION_FRAME_INTERVAL_MS = 55
+local IDLE_UPDATE_INTERVAL_MS = 3600000
 local BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local badgeLogoCache = {}
+local cachedLogoBytes = nil
 
 local function base64(value)
   local output = {}
@@ -34,12 +57,6 @@ local function iconSize()
   return tonumber(shared.config("bar_icon_size", 16)) or 16
 end
 
--- One glyph per configured entity, tinted by state. Noctalia gives a bar
--- widget exactly one click target for its whole rendered area (every other
--- plugin's bar.luau in this repo only ever defines a single onClick/
--- onRightClick pair -- see pschmitt/ha-ai-usage's note on the same
--- constraint), so per-entity toggling lives in the panel, not here: clicking
--- any part of this row opens it.
 local function animationsEnabled()
   return shared.config("animations_enabled", true) ~= false
 end
@@ -57,11 +74,11 @@ local function segment(entity)
   local domain = shared.domainOf(entity.entity_id)
   local hasOverride = type(entity.icon) == "string" and entity.icon ~= ""
   if domain == "fan" and not hasOverride and shared.isOn(entity.state) and animationActive() then
-    return ui.image({
-      path = string.format("assets/fan-propeller-%02d.png", animationFrame),
-      width = iconSize(),
-      height = iconSize(),
-      fit = "contain",
+    return ui.glyph({
+      name = "propeller",
+      size = iconSize(),
+      color = shared.iconColor(entity),
+      rotation = animationAngle,
     })
   end
   return ui.glyph({ name = shared.glyphFor(domain, entity.icon, entity.state), size = iconSize(), color = shared.iconColor(entity) })
@@ -104,11 +121,6 @@ local function tooltip()
     for _, entityId in ipairs(section.entities or {}) do sectioned[entityId] = true end
   end
 
-  -- Tooltip data is a flat list of `{ key, value }` rows; unlike the panel
-  -- tree it has no separator node. Keep section-less entities first, then
-  -- add a visually distinct section-heading row before each populated
-  -- section. This gives the hover summary the intended grouping without
-  -- relying on unsupported tooltip fields.
   local byId = {}
   for _, entity in ipairs(entities) do byId[entity.entity_id] = entity end
   local function addEntity(entity)
@@ -190,15 +202,24 @@ end
 local function badgeLogo(config)
   local position = config.position or "top_right"
   local color = type(config.color) == "string" and config.color:match("^#%x%x%x%x%x%x$") and config.color or "#ff0000"
+  local active = badgeIsActive(config)
+  local cacheKey = position .. ":" .. color:lower() .. ":" .. (active and "1" or "0")
+  local cached = badgeLogoCache[cacheKey]
+  if cached ~= nil then return cached end
+
   local dataDir = noctalia.pluginDataDir()
   if not dataDir then return nil end
   local fileNameColor = color:sub(2):lower()
-  local active = badgeIsActive(config)
   local path = dataDir .. "/ha-badge-v2-" .. position .. "-" .. fileNameColor .. (active and "-on.svg" or "-off.svg")
-  if noctalia.fileExists(path) then return path end
+  if noctalia.fileExists(path) then
+    badgeLogoCache[cacheKey] = path
+    return path
+  end
 
-  local logo = noctalia.readFile(noctalia.pluginDir() .. "/assets/home-assistant-icon.png")
-  if type(logo) ~= "string" or logo == "" then return nil end
+  if cachedLogoBytes == nil then
+    cachedLogoBytes = noctalia.readFile(noctalia.pluginDir() .. "/assets/home-assistant-icon.png") or ""
+  end
+  if cachedLogoBytes == "" then return nil end
   local locations = {
     top_left = { 16, 16 },
     top_right = { 48, 16 },
@@ -212,11 +233,12 @@ local function badgeLogo(config)
   end
   local svg = string.format(
     '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><image href="data:image/png;base64,%s" width="64" height="64"/>%s</svg>',
-    base64(logo),
+    base64(cachedLogoBytes),
     badge
   )
   local ok = noctalia.writeFile(path, svg)
   if not ok then return nil end
+  badgeLogoCache[cacheKey] = path
   return path
 end
 
@@ -226,13 +248,9 @@ local function badgeNode(config)
   return ui.image({ path = "assets/home-assistant-icon.png", width = iconSize(), height = iconSize(), fit = "contain" })
 end
 
--- "single" collapses the whole widget to one fixed icon -- for whoever wants
--- a stable bar slot rather than one that grows/shrinks/recolors with however
--- many entities happen to be configured right now. Defaults to the real
--- Home Assistant mark; Bar: Single icon glyph only takes over once it's set
--- to something other than its own "smart-home" default, for whoever would
--- rather have a plain Tabler glyph than the branded logo.
-local function render()
+local lastAnimating = nil
+
+local function render(updateTooltip)
   local children = {}
   local badge = badgeConfig()
   local singleMode = shared.config("bar_display_mode", "entities") == "single"
@@ -281,64 +299,37 @@ local function render()
   end
   local gap = tonumber(shared.config("bar_spacing", 6)) or 6
   barWidget.render(ui.row({ align = "center", gap = gap }, children))
-  barWidget.setTooltip(tooltip())
-  noctalia.setUpdateInterval(animationActive() and ANIMATION_FRAME_INTERVAL_MS or IDLE_UPDATE_INTERVAL_MS)
+  if updateTooltip then
+    barWidget.setTooltip(tooltip())
+  end
+  local animating = animationActive()
+  if animating ~= lastAnimating then
+    lastAnimating = animating
+    noctalia.setUpdateInterval(animating and ANIMATION_FRAME_INTERVAL_MS or IDLE_UPDATE_INTERVAL_MS)
+  end
 end
 
-noctalia.state.watch("ha.entities", function(value)
-  entities = type(value) == "table" and value or {}
-  render()
+noctalia.state.watch("ha.layout", function(value)
+  applyLayout(value)
+  render(true)
 end)
 
-noctalia.state.watch("ha.sections", function(value)
-  sections = type(value) == "table" and value or {}
-  render()
-end)
-
-noctalia.state.watch("ha.bar_items", function(value)
-  barItems = type(value) == "table" and value or {}
-  render()
-end)
-
-noctalia.state.watch("ha.bar_config", function(value)
-  barConfig = type(value) == "table" and value or {}
-  render()
-end)
-
-noctalia.state.watch("ha.bar_icon", function(value)
-  barIcon = type(value) == "string" and value or nil
-  render()
-end)
-
-noctalia.state.watch("ha.error", function(value)
-  errorMessage = type(value) == "string" and value or ""
-  render()
-end)
-
-noctalia.state.watch("ha.bar_target", function(value)
-  barTargetEntity = value
-  render()
-end)
-
-noctalia.state.watch("ha.bar_actions", function(value)
-  barActions = type(value) == "table" and value or {}
-  render()
+noctalia.state.watch("ha.status", function(value)
+  applyStatus(value)
+  render(true)
 end)
 
 function update()
-  if animationActive() then animationFrame = (animationFrame + 1) % ANIMATION_FRAME_COUNT end
-  render()
+  if not animationActive() then return end
+  animationAngle = (animationAngle + ANIMATION_STEP_DEG) % 360
+  render(false)
 end
 
 function onConfigChanged()
-  animationFrame = 0
-  render()
+  animationAngle = 0
+  render(true)
 end
 
--- Same runAction()/ACTIONS convention pschmitt/battery-icon's bar.luau uses:
--- each interaction setting names one of these, so left/right/middle click
--- and scroll up/down are all independently configurable instead of hardcoded
--- to one action apiece.
 local commandSerial = 0
 
 -- The nonce keeps two identical commands (toggling the same entity twice)
@@ -411,4 +402,4 @@ function onScroll(_axis, steps, _startsGesture)
   runAction("action_" .. gesture, gesture)
 end
 
-render()
+render(true)

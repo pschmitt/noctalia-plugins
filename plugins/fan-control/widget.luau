@@ -66,9 +66,6 @@ local function tooltipRows()
 end
 
 local function render()
-  -- Match Noctalia's documented compact bar-widget glyph size. The explicit
-  -- size keeps this icon aligned with neighbouring built-in widgets when the
-  -- RPM label is hidden.
   local children = {
     ui.glyph({ name = barIcon(), size = 14, color = colors.barColor(snap, "colorize_icon") }),
   }
@@ -107,28 +104,24 @@ end
 
 local function dispatch(payload)
   reqId += 1
-  payload.requestId = tostring(os.time()) .. "-" .. tostring(reqId)
+  payload.requestId = tostring(noctalia.nowMs()) .. "-" .. tostring(reqId)
   noctalia.state.set(COMMAND, payload)
 end
 
--- Reusing snap.percent (already meaningful in every mode — 0 for auto, 100
--- for full, the real duty for manual — see service.luau) means cycling or
--- nudging never causes a surprise jump: "full" -> "manual" via cycle_mode
--- lands on the same 100% it was already spinning at.
 local function cycleMode()
   if snap.mode == "auto" then
-    dispatch({ action = "set_mode", mode = "full" })
+    dispatch({ action = "set_mode", mode = "full", showOsd = true })
   elseif snap.mode == "full" then
-    dispatch({ action = "set_percent", value = snap.percent or 100 })
+    dispatch({ action = "set_percent", value = snap.percent or 100, showOsd = true })
   else
-    dispatch({ action = "set_mode", mode = "auto" })
+    dispatch({ action = "set_mode", mode = "auto", showOsd = true })
   end
 end
 
 local function adjustPercent(direction)
   local step = tonumber(noctalia.getConfig("percent_step")) or 10
   local target = math.clamp((snap.percent or 0) + direction * step, 0, 100)
-  dispatch({ action = "set_percent", value = target })
+  dispatch({ action = "set_percent", value = target, showOsd = true })
 end
 
 local ACTIONS = {
@@ -141,16 +134,19 @@ local ACTIONS = {
 }
 
 local function runAction(settingKey)
-  if not snap.available then
-    return
-  end
   local action = ACTIONS[noctalia.getConfig(settingKey)]
-  if monitorOnly() and action ~= ACTIONS.panel then
+  if not action then
     return
   end
-  if action then
+  -- Always allow opening the panel so users can see the unavailable message.
+  if action == ACTIONS.panel then
     action()
+    return
   end
+  if not snap.available or monitorOnly() then
+    return
+  end
+  action()
 end
 
 function onClick()
@@ -166,8 +162,6 @@ function onMiddleClick()
 end
 
 function onScroll(_axis, steps, _startsGesture)
-  -- Positive steps is a scroll *down* (matches noctalia's own convention,
-  -- e.g. niri-active-workspace's onScroll), not up.
   runAction(steps > 0 and "action_scroll_down" or "action_scroll_up")
 end
 

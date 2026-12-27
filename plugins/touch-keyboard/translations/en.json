@@ -1,0 +1,12 @@
+{
+  "tooltip": {
+    "title": "Touch keyboard",
+    "unavailable": "Unavailable",
+    "enabled": "Enabled",
+    "off": "Off",
+    "click": "Click",
+    "toggle": "Toggle keyboard",
+    "right_click": "Right click",
+    "dismiss": "Dismiss keyboard"
+  }
+}

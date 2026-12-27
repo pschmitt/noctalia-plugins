@@ -3,16 +3,26 @@
 -- duration and the panel's per-day totals agree on what counts as overtime and
 -- which colour says so.
 --
--- Every duration in this plugin is "H:MM" text, so the hour is just the part
--- before the colon; the comparison is strictly greater, matching what the bar
--- has always done (exactly 7h on a 7h threshold is not yet overtime).
+-- Every duration in this plugin is "H:MM" text; compare total minutes strictly
+-- against threshold * 60 so 7:00 is not overtime on a 7h threshold, while 7:01
+-- is.
 
 local M = {}
 
+function M.totalMinutes(duration)
+  local h, m = string.match(duration or "", "^(%d+):(%d+)")
+  local hours = tonumber(h)
+  local minutes = tonumber(m)
+  if hours == nil or minutes == nil then
+    return nil
+  end
+  return hours * 60 + minutes
+end
+
 function M.isOvertime(duration)
-  local hours = tonumber(string.match(duration or "", "^(%d+):"))
+  local total = M.totalMinutes(duration)
   local threshold = tonumber(noctalia.getConfig("overtime_hours")) or 7
-  return hours ~= nil and hours > threshold
+  return total ~= nil and total > threshold * 60
 end
 
 function M.color(duration)

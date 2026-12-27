@@ -1,13 +1,13 @@
 id = "pschmitt/duo-status"
 name = "Duo Status"
-version = "0.1.0"
-plugin_api = 42
+version = "0.2.0"
+plugin_api = 63
 author = "pschmitt"
 license = "GPL-3.0-only"
 icon = "wifi-2"
 description = "iPhone Duo-inspired circular battery and Wi-Fi indicator with a unified power and network panel."
 tags = ["bar", "panel", "system", "hardware", "network", "battery"]
-dependencies = ["nmcli", "find"]
+dependencies = ["nmcli", "ip", "busctl", "powerprofilesctl", "find", "noctalia"]
 
 # ── General Settings ─────────────────────────────────────────────────────────
 
@@ -75,14 +75,14 @@ label_key = "settings.critical_color.label"
 description_key = "settings.critical_color.description"
 default = "error"
 
-# ── Bar Widget ───────────────────────────────────────────────────────────────
-
 [[setting]]
 key = "animations_enabled"
 type = "bool"
 label_key = "settings.animations_enabled.label"
 description_key = "settings.animations_enabled.description"
 default = true
+
+# ── Bar Widget ───────────────────────────────────────────────────────────────
 
 [[widget]]
 id = "bar"

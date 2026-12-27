@@ -2,8 +2,8 @@
   lib,
   stdenvNoCC,
   coreutils,
+  findutils,
   imagemagick,
-  gnused,
   power-profiles-daemon,
   roboto,
   sound-theme-freedesktop,
@@ -47,16 +47,14 @@ stdenvNoCC.mkDerivation {
       --subst-var-by pkexec /run/wrappers/bin/pkexec \
       --subst-var-by powerprofilesctl ${power-profiles-daemon}/bin/powerprofilesctl \
       --subst-var-by ryzenadj_tdp /run/current-system/sw/bin/ryzenadj-tdp \
-      --subst-var-by udevadm ${systemd}/bin/udevadm \
       --subst-var-by busctl ${systemd}/bin/busctl \
       --subst-var-by systemctl ${systemd}/bin/systemctl \
       --subst-var-by systemd_inhibit ${systemd}/bin/systemd-inhibit \
       --subst-var-by systemd_run ${systemd}/bin/systemd-run \
-      --subst-var-by nproc ${coreutils}/bin/nproc \
       --subst-var-by sleep ${coreutils}/bin/sleep \
       --subst-var-by stdbuf ${coreutils}/bin/stdbuf \
-      --subst-var-by sed ${gnused}/bin/sed \
-      --subst-var-by upower ${upower}/bin/upower
+      --subst-var-by upower ${upower}/bin/upower \
+      --subst-var-by find ${findutils}/bin/find
 
     runHook postInstall
   '';

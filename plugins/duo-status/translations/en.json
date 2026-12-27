@@ -1,6 +1,53 @@
 {
+  "osd": {
+    "connected": "Connected to {ssid}",
+    "disconnected": "Disconnected",
+    "forgotten": "Forgot {ssid}",
+    "ip_copied": "Copied {ip}",
+    "wifi_off": "Wi-Fi off",
+    "wifi_on": "Wi-Fi on"
+  },
+  "panel": {
+    "active": "Active",
+    "balanced": "Balanced",
+    "cancel": "Cancel",
+    "charging": "Charging",
+    "close": "Close",
+    "connect_to": "Connect to {ssid}",
+    "connected": "Connected",
+    "connection_failed": "Connection failed",
+    "discharging": "Discharging",
+    "disconnected": "Disconnected",
+    "dismiss": "Dismiss",
+    "enter_password": "Enter password",
+    "ethernet": "Ethernet",
+    "full": "Full",
+    "hidden_network": "Hidden network",
+    "hide_networks": "Hide networks",
+    "menu_connect": "Connect",
+    "menu_copy_ip": "Copy IP",
+    "menu_disconnect": "Disconnect",
+    "menu_forget": "Forget network",
+    "nearby_networks": "Nearby networks",
+    "network": "network",
+    "network_actions_hint": "Right-click for network actions",
+    "network_settings": "Network settings",
+    "not_charging": "Plugged in",
+    "open_settings": "Plugin settings",
+    "password_placeholder": "Password for {ssid}",
+    "performance": "Turbo",
+    "power_saver": "Saver",
+    "refresh": "Refresh status",
+    "remaining": "left",
+    "rescan_wifi": "Rescan Wi-Fi",
+    "title": "Duo Status",
+    "to_full": "to full"
+  },
   "settings": {
-    "animations_enabled": { "label": "Enable animations", "description": "Animate busy and pending states in the popup, such as the cycling hourglass on buttons while a command runs." },
+    "animations_enabled": {
+      "label": "Enable animations",
+      "description": "Animate spinning refresh and pending indicators in the popup."
+    },
     "battery_device": {
       "label": "Battery Device",
       "description": "The power supply device name in sysfs (e.g., BAT0 or BAT1)."
@@ -41,5 +88,10 @@
       "label": "Show Percentage Label",
       "description": "Show the battery percentage text beside the circular indicator."
     }
+  },
+  "tooltip": {
+    "battery": "Battery",
+    "initializing": "Initializing...",
+    "network": "Network"
   }
 }

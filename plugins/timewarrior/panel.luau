@@ -1,65 +1,49 @@
 --!nonstrict
--- Timewarrior panel — a start/stop toggle plus week/month/year totals and
--- this week's daily breakdown, ported from the DMS TimewarriorWidget.qml
--- popoutContent.
+-- Timewarrior panel — a start/stop toggle, workday progress ring, week/month/
+-- year totals, editable per-day interval list with right-click context menu,
+-- and a collapsible daily breakdown.
 --
--- The toggle and the editable time fields only publish commands through
--- "tw_cmd"; service.luau owns what actually runs (see its
--- start_command/stop_command handling and `timew modify` wrapper) and reports
--- back through "tw_action".
+-- Publishes commands through "tw_cmd" and watches the service's consolidated
+-- "tw_snapshot" and "tw_action" state keys.
 
 local duration = require("./lib/duration.luau")
 local formats = require("./lib/formats.luau")
 local overtime = require("./lib/overtime.luau")
 
--- Panel state updates keep arriving from the service while the popup is
--- closed; building a whole UI tree for a panel nobody can see is wasted work,
--- so render() only runs between onOpen and onClose.
 local panelIsOpen = false
 
-local summary = noctalia.state.get("tw_summary") or { week = "0:00", month = "0:00", year = "0:00", days = {} }
-local status = noctalia.state.get("tw_status") or { active = false, duration = "" }
-local intervals = noctalia.state.get("tw_intervals") or {}
+local summary = { week = "0:00", month = "0:00", year = "0:00", days = {} }
+local status = { active = false, duration = "", today = "0:00", since = "", closed = 0 }
+local intervals = {}
 local action = nil
+
+local cmdNonce = 0
 local pendingToggle = nil
--- When every command finished while a toggle was still waiting for the status
--- to confirm it. A start hook can succeed without tracking beginning (no timew
--- task wired up on that machine), and the panel must not sit in its optimistic
--- "Started" state forever, so after SETTLE_MS it shows what the tracker says.
 local pendingSettleSince = nil
 local SETTLE_MS = 3000
+local EDIT_TIMEOUT_MS = 10000
+local DELETE_TIMEOUT_MS = 10000
 local pendingEdit = nil
 local breakdownExpanded = false
--- Which boundary is currently being edited, as { id, field }, or nil while the
--- list is just being read. Only one cell is ever an input at a time.
 local editing = nil
--- Which interval is showing its delete button, as its id, or nil. Rows are
--- read far more often than they are deleted, so the trash stays out of sight
--- until the row's id or its duration is clicked.
 local revealed = nil
--- Which interval is one click away from being deleted, as its id, or nil.
--- Deleting is irreversible, so the trash button only arms the confirmation and
--- a second, deliberately different control commits it.
 local pendingDelete = nil
--- A delete keeps its row visible while the command runs, then fades the row
--- out after the service publishes the refreshed interval list.
+-- Tracked by immutable { startEpoch, endEpoch } so deleting a non-oldest
+-- interval is never confused by positional @id renumbering.
 local deleting = nil
 local fadingDelete = nil
 local deleteFadeDurationMs = 240
--- Which day the interval list is showing, as YYYY-MM-DD, or nil for today.
--- Set by clicking a row in the weekly breakdown.
 local selectedDate = nil
 local render
+
+local function animationsEnabled()
+  return noctalia.getConfig("animations_enabled") ~= false
+end
 
 local function currentFormat()
   return formats.get("panel_time_format")
 end
 
--- Every command runs through the same "tw_action" state, and this button is
--- the panel's only place to say something is in flight — so it has to name the
--- command that is actually running. It used to read the tracking state
--- instead, which meant a sync (or an edit, or a delete) announced itself as
--- "Starting…".
 local BUSY_STATES = {
   start = { text = "Starting…", glyph = "player-play", variant = "primary" },
   stop = { text = "Stopping…", glyph = "player-stop", variant = "destructive" },
@@ -68,13 +52,10 @@ local BUSY_STATES = {
   delete = { text = "Deleting…", glyph = "trash", variant = "secondary" },
 }
 
-local syncFrame = 0
-local syncElapsedMs = 0
-local SYNC_FRAME_COUNT = 12
-local SYNC_FRAME_INTERVAL_MS = 100
--- The start/stop button's own icon cycles an hourglass filling up while its
--- command runs. Noctalia's glyphs cannot be rotated, so the motion is a swap
--- between glyphs, driven by the same frame tick as the spinner.
+local spinAngle = 0
+local spinElapsedMs = 0
+local SPIN_INTERVAL_MS = 100
+local SPIN_STEP_DEG = 30
 local BUSY_GLYPH_FRAMES = { "hourglass-empty", "hourglass-low", "hourglass-high", "hourglass" }
 local BUSY_GLYPH_INTERVAL_MS = 200
 local glyphFrame = 1
@@ -85,29 +66,59 @@ local function syncBusy()
 end
 
 local function animationActive()
+  if not panelIsOpen or not animationsEnabled() then
+    return false
+  end
   local actionBusy = action ~= nil and action.running == true
-  return noctalia.getConfig("animations_enabled") ~= false
-    and (actionBusy or deleting ~= nil or fadingDelete ~= nil)
+  return actionBusy or deleting ~= nil or fadingDelete ~= nil
 end
 
-local function syncSpinner(size)
-  return ui.image({
-    path = string.format("assets/sync-spinner-%02d.png", syncFrame),
-    width = size,
-    height = size,
-    fit = "contain",
+local function hasPendingTimeout()
+  return panelIsOpen and (
+    pendingSettleSince ~= nil
+    or pendingEdit ~= nil
+    or deleting ~= nil
+  )
+end
+
+local function checkTimeouts()
+  local now = noctalia.nowMs()
+  local changed = false
+  if pendingSettleSince ~= nil and now - pendingSettleSince >= SETTLE_MS then
+    pendingToggle = nil
+    pendingSettleSince = nil
+    changed = true
+  end
+  if pendingEdit ~= nil and now - pendingEdit.since >= EDIT_TIMEOUT_MS then
+    pendingEdit = nil
+    changed = true
+  end
+  if deleting ~= nil and now - deleting.since >= DELETE_TIMEOUT_MS then
+    deleting = nil
+    changed = true
+  end
+  return changed
+end
+
+local function spinningRefreshGlyph(size, color)
+  return ui.glyph({
+    name = "refresh",
+    size = size,
+    color = color,
+    rotation = animationsEnabled() and spinAngle or nil,
   })
 end
 
-local function animatedBusyGlyph(busy)
-  if busy.glyph == "refresh" or noctalia.getConfig("animations_enabled") == false then
+local function buttonGlyphForBusy(busy)
+  if busy.glyph == "refresh" then
+    return animationsEnabled() and ui.glyph({ name = "refresh", rotation = spinAngle }) or "refresh"
+  end
+  if not animationsEnabled() then
     return busy.glyph
   end
   return BUSY_GLYPH_FRAMES[glyphFrame]
 end
 
--- The panel's headline control: one big button that starts or stops tracking
--- depending on the current state, plus the running interval beside it.
 local function toggle()
   local active = status.active == true
   local busy = nil
@@ -115,9 +126,6 @@ local function toggle()
     busy = BUSY_STATES[action.action]
   end
 
-  -- Just the verb: the subtitle above already says whether anything is being
-  -- tracked, so "Stop tracking" on the button was saying it twice. The tooltip
-  -- keeps the long form.
   local label = busy and busy.text or (active and "Stop" or "Start")
   if busy ~= nil and action.action == "sync" and pendingToggle ~= nil then
     label = (pendingToggle == "start" and "Started" or "Stopped") .. " · Syncing…"
@@ -130,51 +138,22 @@ local function toggle()
   end
   local buttonBusy = busy ~= nil or pendingToggle ~= nil
 
-  local children = {
-    ui.button({
-      text = label,
-      glyph = busy and (animatedBusyGlyph(busy)) or (targetActive and "player-stop" or "player-play"),
-      glyphSize = 18,
-      -- Keep the actual control mounted while work runs. Its label explains
-      -- the current action; the adjacent spinner supplies motion without
-      -- swapping the button for a different-looking loading surface.
-      variant = busy and busy.variant or (targetActive and "destructive" or "primary"),
-      enabled = not buttonBusy,
-      height = 44,
-      flexGrow = 1,
-      tooltip = buttonBusy and label or (active and "Stop tracking" or "Start tracking"),
-      onClick = "onToggle",
-    }),
-  }
-  if busy ~= nil and action.action == "sync" and noctalia.getConfig("animations_enabled") ~= false then
-    -- A button's glyph cannot rotate, so while a sync runs the button is drawn
-    -- as a row of the same size and colour with the spinning sync frames in
-    -- place of its static icon.
-    children[1] = ui.row({
-      key = "toggle-syncing",
-      gap = 8,
-      height = 44,
-      flexGrow = 1,
-      align = "center",
-      justify = "center",
-      fill = "secondary",
-      radius = 10,
-    }, {
-      syncSpinner(20),
-      ui.label({ text = label, fontSize = 14, fontWeight = "bold", color = "on_secondary" }),
-    })
-  end
-  if busy ~= nil and action.action ~= "sync" then
-    table.insert(children, ui.row({ width = 20, height = 44, align = "center", justify = "center" }, {
-      syncSpinner(18),
-    }))
-  end
-  -- The failure message goes under the button row, not in it: inside the row
-  -- a long message (a failing start hook's error) took the button's width,
-  -- squeezed the button to a sliver, overlapped its label and pushed the whole
-  -- popup wider.
+  local glyph = busy and buttonGlyphForBusy(busy) or (targetActive and "player-stop" or "player-play")
+
   return ui.column({ gap = 4 }, {
-    ui.row({ gap = 6, align = "center" }, children),
+    ui.row({ gap = 6, align = "center" }, {
+      ui.button({
+        text = label,
+        glyph = glyph,
+        glyphSize = 18,
+        variant = busy and busy.variant or (targetActive and "destructive" or "primary"),
+        enabled = not buttonBusy,
+        height = 44,
+        flexGrow = 1,
+        tooltip = buttonBusy and label or (active and "Stop tracking" or "Start tracking"),
+        onClick = "onToggle",
+      }),
+    }),
     ui.row({ justify = "center", visible = action ~= nil and (action.message or "") ~= "" }, {
       ui.label({
         text = action and action.message or "",
@@ -187,22 +166,14 @@ local function toggle()
 end
 
 local function sendCommand(cmd)
-  cmd.n = noctalia.nowMs()
+  cmdNonce += 1
+  cmd.n = `{noctalia.nowMs()}-{cmdNonce}`
   noctalia.state.set("tw_cmd", cmd)
 end
 
--- One row per interval tracked today: id, start, end, duration. The
--- boundaries read as plain labels and become an input only when clicked —
--- `focus = true` seeds keyboard focus once, at creation, so the field is ready
--- to type in. There is no blur callback in the plugin UI vocabulary, hence the
--- explicit cancel button rather than click-away-to-dismiss.
 local PANEL_PADDING = 12
-
 local TIME_FONT_SIZE = 13
 
--- `timew` stores seconds, so both precisions are just a rendering of the same
--- epoch. The edit field seeds from the rendered value, which means the choice
--- here is also the precision an edit is expressed in.
 local function todayDate()
   return noctalia.formatTime("%Y-%m-%d", math.floor(noctalia.nowMs() / 1000))
 end
@@ -211,9 +182,13 @@ local function activeDate()
   return selectedDate or todayDate()
 end
 
-local function findInterval(date, id, source)
+local function sameInterval(a, b)
+  return a ~= nil and b ~= nil and a.startEpoch == b.startEpoch and a.endEpoch == b.endEpoch
+end
+
+local function findIntervalByEpoch(date, target, source)
   for _, row in ipairs((source or intervals)[date] or {}) do
-    if tostring(row.id) == tostring(id) then
+    if sameInterval(row, target) then
       return row
     end
   end
@@ -279,24 +254,103 @@ local function timeCellWidth()
   return secondsPrecision() and 104 or 84
 end
 
+local function startDeleting(row)
+  pendingDelete = nil
+  revealed = nil
+  editing = nil
+  deleting = {
+    startEpoch = row.startEpoch,
+    endEpoch = row.endEpoch,
+    date = activeDate(),
+    row = row,
+    since = noctalia.nowMs(),
+  }
+  action = { action = "delete", running = true, message = "" }
+  sendCommand({ action = "delete", id = row.id })
+  render()
+end
+
+local function openIntervalMenu(row)
+  panel.openContextMenu({
+    items = {
+      { kind = "header", label = `Interval @{row.id}` },
+      { id = "edit-start", label = "Edit start time" },
+      { id = "edit-end", label = "Edit end time", enabled = not row.open },
+      { kind = "separator" },
+      { id = "delete", label = "Delete interval" },
+    },
+    onActivate = "onIntervalMenuAction",
+    context = tostring(row.id),
+  })
+end
+
+function onIntervalMenuAction(actionId, intervalIdStr)
+  local targetId = tonumber(intervalIdStr)
+  if targetId == nil then
+    return
+  end
+  local targetRow = nil
+  for _, row in ipairs(intervals[activeDate()] or {}) do
+    if row.id == targetId then
+      targetRow = row
+      break
+    end
+  end
+  if targetRow == nil then
+    return
+  end
+  if actionId == "edit-start" then
+    editing = { id = targetRow.id, field = "start" }
+    pendingDelete = nil
+    revealed = nil
+    render()
+  elseif actionId == "edit-end" and not targetRow.open then
+    editing = { id = targetRow.id, field = "end" }
+    pendingDelete = nil
+    revealed = nil
+    render()
+  elseif actionId == "delete" then
+    revealed = targetRow.id
+    pendingDelete = targetRow.id
+    editing = nil
+    render()
+  end
+end
+
 local function timeCell(row, field, value)
   local cellWidth = timeCellWidth()
-  if pendingEdit ~= nil and pendingEdit.id == row.id and pendingEdit.field == field then
+  if pendingEdit ~= nil and sameInterval(row, pendingEdit) and pendingEdit.field == field then
     value = pendingEdit.value
   end
   if editing ~= nil and editing.id == row.id and editing.field == field then
+    local boundaryEpoch = field == "start" and row.startEpoch or row.endEpoch
+    local boundaryDate = boundaryEpoch ~= nil and noctalia.formatTime("%Y-%m-%d", boundaryEpoch) or activeDate()
     return ui.row({ gap = 2, align = "center" }, {
       ui.input({
-        key = `edit-{field}-{row.id}`,
+        key = `edit-{field}-{row.id}-{row.startEpoch}`,
         value = value,
         width = cellWidth,
         fontSize = TIME_FONT_SIZE,
         focus = true,
+        selectAll = true,
         submitOnEnter = true,
         onSubmit = function(entered)
           editing = nil
-          pendingEdit = { id = row.id, field = field, value = entered }
-          sendCommand({ action = "modify", field = field, id = row.id, value = entered })
+          pendingEdit = {
+            id = row.id,
+            startEpoch = row.startEpoch,
+            endEpoch = row.endEpoch,
+            field = field,
+            value = entered,
+            since = noctalia.nowMs(),
+          }
+          sendCommand({
+            action = "modify",
+            field = field,
+            id = row.id,
+            value = entered,
+            boundaryDate = boundaryDate,
+          })
           render()
         end,
       }),
@@ -316,10 +370,11 @@ local function timeCell(row, field, value)
   end
 
   return ui.row({
-    key = `show-{field}-{row.id}`,
+    key = `show-{field}-{row.id}-{row.startEpoch}`,
     width = cellWidth,
     justify = "center",
     padding = 3,
+    tooltip = `Click to edit {field} time`,
     onClick = function()
       editing = { id = row.id, field = field }
       pendingDelete = nil
@@ -334,29 +389,30 @@ local function intervalRow(row, fmt, options)
   options = options or {}
   local isDeleting = options.deleting == true
   local opacity = options.opacity or 1
-  -- The id and the duration are the row's "handles": clicking either reveals
-  -- the delete button, clicking again puts it away. Neither is an editable
-  -- value, so a click on them has nothing else to mean.
   local toggleReveal = function()
-    revealed = revealed == row.id and nil or row.id
+    revealed = if revealed == row.id then nil else row.id
     pendingDelete = nil
     render()
   end
 
   local children = {
-    -- Fixed-width and right-aligned: a bare label with a width still lays out
-    -- its own text, so a two-digit id ("@10") pushed the times a few pixels
-    -- further right than a one-digit one ("@9") and the columns stopped
-    -- lining up between rows.
-    ui.row({ width = 34, justify = "end", padding = 3, onClick = toggleReveal }, {
-      ui.label({ text = `@{row.id}`, fontSize = 11, color = "on_surface_variant" }),
+    ui.button({
+      text = `@{row.id}`,
+      variant = "ghost",
+      width = 44,
+      height = 26,
+      fontSize = 11,
+      contentAlign = "end",
+      tooltip = "Click to reveal delete · Right-click for actions",
+      onClick = toggleReveal,
+      onRightClick = function()
+        openIntervalMenu(row)
+      end,
     }),
     timeCell(row, "start", clockText(row.startEpoch)),
     ui.label({ text = "→", fontSize = 12, color = "on_surface_variant" }),
   }
 
-  -- The open interval has no end to edit: setting one is what Stop is for,
-  -- and `timew modify end` on an open interval is an error anyway.
   if row.open then
     table.insert(children, ui.row({ width = timeCellWidth(), justify = "center" }, {
       ui.label({ text = "running", fontSize = TIME_FONT_SIZE, color = "primary" }),
@@ -365,15 +421,19 @@ local function intervalRow(row, fmt, options)
     table.insert(children, timeCell(row, "end", clockText(row.endEpoch)))
   end
 
-  table.insert(children, ui.row({ justify = "end", flexGrow = 1, padding = 3, onClick = toggleReveal }, {
+  table.insert(children, ui.row({
+    justify = "end",
+    flexGrow = 1,
+    padding = 3,
+    tooltip = "Click to reveal delete",
+    onClick = toggleReveal,
+  }, {
     ui.label({ text = duration.format(row.duration, fmt), fontSize = 12 }),
   }))
 
-  -- An empty slot the width of the button keeps the durations in one column
-  -- whether or not a row is showing its trash.
   if isDeleting then
     table.insert(children, ui.row({ width = 22, height = 22, align = "center", justify = "center" }, {
-      syncSpinner(16),
+      spinningRefreshGlyph(16, "on_surface_variant"),
     }))
   elseif revealed ~= row.id then
     table.insert(children, ui.row({ width = 22 }, {}))
@@ -385,12 +445,7 @@ local function intervalRow(row, fmt, options)
       glyphSize = 12,
       tooltip = `Delete interval @{row.id} — this cannot be undone`,
       onClick = function()
-        pendingDelete = nil
-        revealed = nil
-        deleting = { id = row.id, date = activeDate(), row = row }
-        action = { action = "delete", running = true, message = "" }
-        sendCommand({ action = "delete", id = row.id })
-        render()
+        startDeleting(row)
       end,
     }))
     table.insert(children, ui.button({
@@ -422,13 +477,10 @@ local function intervalRow(row, fmt, options)
     }))
   end
 
-  return ui.row({ key = `interval-{row.id}`, gap = 6, align = "center", opacity = opacity }, children)
+  local rowKey = `interval-{row.startEpoch}-{tostring(row.endEpoch or "open")}`
+  return ui.row({ key = rowKey, gap = 6, align = "center", opacity = opacity }, children)
 end
 
--- The weekday the breakdown row was labelled with, so clicking "Fr 2026-09-04"
--- doesn't drop the "Fr" from the heading it opens. The breakdown is the same
--- source, with the intervals themselves as the fallback for a day it doesn't
--- list (an empty day reached through the panel's open context).
 local function weekdayFor(date)
   for _, day in ipairs(summary.days or {}) do
     if day.date == date then
@@ -442,9 +494,6 @@ local function weekdayFor(date)
   return ""
 end
 
--- The hint leans on everything available to say "aside" quietly: a pencil, a
--- smaller size, the muted role colour — and an italic face when
--- italic_font_family names one, since a label cannot ask for a slant.
 local function editHint()
   local family = noctalia.getConfig("italic_font_family")
   local label = {
@@ -471,35 +520,26 @@ local function intervalSection(fmt)
     table.insert(visibleRows, { row = row })
   end
   if fadingDelete ~= nil and fadingDelete.date == date then
-    local present = false
-    for _, row in ipairs(rows) do
-      if tostring(row.id) == tostring(fadingDelete.row.id) then
-        present = true
-        break
-      end
-    end
-    if not present then
-      table.insert(visibleRows, { row = fadingDelete.row, opacity = math.max(0, 1 - fadingDelete.elapsedMs / deleteFadeDurationMs) })
+    if findIntervalByEpoch(date, fadingDelete.row, intervals) == nil then
+      table.insert(visibleRows, {
+        row = fadingDelete.row,
+        opacity = math.max(0, 1 - fadingDelete.elapsedMs / deleteFadeDurationMs),
+      })
     end
   end
   local weekday = weekdayFor(date)
 
-  local heading = ui.row({ align = "center", gap = 6 }, {
+  local headingChildren = {
     ui.label({
       text = isToday and "Today" or (weekday ~= "" and `{weekday} {date}` or date),
       fontSize = 14,
       fontWeight = "bold",
-      -- The heading takes the slack, so the hint sits against the right edge
-      -- (or against the "Today" button, when that is there) instead of
-      -- floating next to the title.
       flexGrow = 1,
     }),
     editHint(),
-  })
-  -- Only offered while looking at another day: the way back is otherwise a
-  -- second click on the highlighted breakdown row, which is less obvious.
+  }
   if not isToday then
-    table.insert(heading.children, ui.button({
+    table.insert(headingChildren, ui.button({
       text = "Today",
       glyph = "arrow-back-up",
       variant = "ghost",
@@ -513,6 +553,7 @@ local function intervalSection(fmt)
       end,
     }))
   end
+  local heading = ui.row({ align = "center", gap = 6 }, headingChildren)
 
   local children = { heading }
   if #visibleRows == 0 then
@@ -524,7 +565,7 @@ local function intervalSection(fmt)
   else
     for _, entry in ipairs(visibleRows) do
       local row = entry.row
-      local isDeleting = deleting ~= nil and deleting.date == date and tostring(deleting.id) == tostring(row.id)
+      local isDeleting = deleting ~= nil and deleting.date == date and sameInterval(row, deleting)
       table.insert(children, intervalRow(row, fmt, {
         deleting = isDeleting,
         opacity = entry.opacity,
@@ -535,12 +576,6 @@ local function intervalSection(fmt)
   return ui.column({ gap = 4 }, children)
 end
 
--- Which week/month/year the figure above is actually about. The totals come
--- from `timew`'s own :week/:month/:year, so this is only ever the current one —
--- the ISO week number (Monday-based, like timew's week), the abbreviated month
--- name, and the year. Rendered in the box's own label to keep the boxes one
--- line tall, and via noctalia.formatTime, so month names follow the same
--- locale as the weekday labels in the breakdown.
 local function statContext(kind)
   local now = math.floor(noctalia.nowMs() / 1000)
   if kind == "week" then
@@ -570,9 +605,6 @@ local function statBox(label, kind, value)
   })
 end
 
--- Clicking a day swaps the interval list above to that day; clicking the
--- selected one goes back to today. Every day of the week is already in
--- "tw_intervals", so this costs no extra `timew` call.
 local function dayRow(day, fmt)
   local date = day.date or ""
   local selected = date == activeDate()
@@ -584,7 +616,7 @@ local function dayRow(day, fmt)
     radius = 6,
     fill = selected and "surface_container" or "#00000000",
     onClick = function()
-      selectedDate = (selectedDate == date or date == todayDate()) and nil or date
+      selectedDate = if selectedDate == date or date == todayDate() then nil else date
       editing = nil
       pendingDelete = nil
       revealed = nil
@@ -597,10 +629,6 @@ local function dayRow(day, fmt)
         color = selected and "on_surface" or "on_surface_variant",
         fontSize = 13,
       }),
-      -- Today is the one date in a fortnight worth recognising without
-      -- reading it, and unlike the selection highlight this stays put when
-      -- another day is being inspected. Hidden rather than omitted on the
-      -- other rows, so every row lays its date and duration out identically.
       ui.row({
         visible = date == todayDate(),
         fill = "primary/0.18",
@@ -611,29 +639,20 @@ local function dayRow(day, fmt)
         ui.label({ text = "TODAY", fontSize = 9, fontWeight = "bold", color = "primary" }),
       }),
     }),
-    -- Same overtime threshold and colours the bar widget uses, so a long day
-    -- reads the same here as it did in the bar while it was being worked.
     ui.label({ text = duration.format(day.duration, fmt), fontSize = 13, color = overtime.color(day.duration) }),
   })
 end
 
--- Optional, and off unless sync_enabled says otherwise: a sync is a
--- Timewarrior deployment choice, not something every user of this widget has.
--- ui.row with no children is the "render nothing" spelling, since a nil child
--- would be a hole in the header's child list.
 local function syncButton()
   if noctalia.getConfig("sync_enabled") ~= true and not syncBusy() then
-    return ui.row({ visible = false }, {})
+    return nil
   end
 
   local busy = syncBusy()
-  if busy then
-    return ui.row({ width = 32, height = 32, align = "center", justify = "center" }, {
-      syncSpinner(16),
-    })
-  end
   return ui.button({
-    glyph = "refresh",
+    glyph = (busy and animationsEnabled())
+      and ui.glyph({ name = "refresh", rotation = spinAngle })
+      or "refresh",
     variant = "ghost",
     controlSize = "sm",
     enabled = not busy,
@@ -642,21 +661,44 @@ local function syncButton()
   })
 end
 
+local function workdayProgressRing()
+  local todayMinutes = overtime.totalMinutes(status.today) or 0
+  if status.active ~= true and todayMinutes <= 0 then
+    return nil
+  end
+  local thresholdHours = math.max(1, tonumber(noctalia.getConfig("overtime_hours")) or 7)
+  local progress = math.clamp(todayMinutes / (thresholdHours * 60), 0, 1)
+  local ringColor = overtime.isOvertime(status.today)
+    and (noctalia.getConfig("label_overtime_color") or "error")
+    or "primary"
+  local todayText = duration.format(status.today or "0:00", currentFormat())
+  return ui.row({
+    width = 28,
+    height = 28,
+    align = "center",
+    justify = "center",
+    tooltip = `Today: {todayText} / {thresholdHours}h`,
+  }, {
+    ui.ring({
+      progress = progress,
+      fill = ringColor,
+      track = "outline_variant/0.4",
+      thickness = 2.5,
+      width = 20,
+      height = 20,
+    }),
+  })
+end
+
 local function header()
   local active = status.active == true
-  return ui.row({ gap = 8, align = "center" }, {
-    -- Sized against the title and subtitle stacked beside it (16px + 11px
-    -- plus the column gap), so the logo reads as the panel's mark rather than
-    -- a small icon in front of the text.
+  local children = {
     ui.image({
       path = "assets/timewarrior-logo.svg",
       width = 34,
       height = 34,
       fit = "contain",
     }),
-    -- The tracking state belongs next to the title, not under the button: it
-    -- says what the plugin is doing, while the button says what a click will
-    -- do to it.
     ui.column({ gap = 1, flexGrow = 1 }, {
       ui.label({ text = "Timewarrior", fontSize = 16, fontWeight = "bold" }),
       ui.label({
@@ -665,20 +707,34 @@ local function header()
         color = active and "primary" or "on_surface_variant",
       }),
     }),
-    syncButton(),
-    ui.button({
-      glyph = "settings",
-      variant = "ghost",
-      controlSize = "sm",
-      tooltip = "Plugin settings",
-      onClick = "onSettings",
-    }),
-  })
+  }
+
+  local ring = workdayProgressRing()
+  if ring ~= nil then
+    table.insert(children, ring)
+  end
+  local syncBtn = syncButton()
+  if syncBtn ~= nil then
+    table.insert(children, syncBtn)
+  end
+  table.insert(children, ui.button({
+    glyph = "settings",
+    variant = "ghost",
+    controlSize = "sm",
+    tooltip = "Plugin settings",
+    onClick = "onSettings",
+  }))
+
+  return ui.row({ gap = 8, align = "center" }, children)
 end
 
-function render()
-  if not panelIsOpen then return end
-  panel.setNeedsFrameTick(animationActive() or pendingSettleSince ~= nil)
+render = function()
+  if not panelIsOpen then
+    return
+  end
+  panel.setNeedsFrameTick(animationActive())
+  panel.setWantsSecondTicks(hasPendingTimeout())
+
   local fmt = currentFormat()
   local content = {
     header(),
@@ -702,11 +758,8 @@ function render()
     end
     local configuredDays = math.floor(tonumber(noctalia.getConfig("breakdown_days")) or 14)
     if configuredDays <= 14 then
-      -- The content-height panel can fit the default fortnight without an
-      -- inner scroll area, so expanding it grows the popup instead.
       table.insert(content, ui.column({ gap = 4 }, rows))
     else
-      -- Longer configured windows can exceed max_height; keep those usable.
       table.insert(content, ui.scroll({ flexGrow = 1, gap = 4 }, rows))
     end
   elseif breakdownExpanded then
@@ -719,25 +772,32 @@ function render()
   }, content))
 end
 
-noctalia.state.watch("tw_summary", function(val)
-  if type(val) == "table" then
-    summary = val
-    render()
+local function applySnapshot(snap)
+  if type(snap) ~= "table" then
+    return
   end
-end)
-
-noctalia.state.watch("tw_intervals", function(val)
-  if type(val) == "table" then
+  if type(snap.status) == "table" then
+    status = snap.status
+    if (pendingToggle == "start" and status.active == true)
+      or (pendingToggle == "stop" and status.active == false)
+    then
+      pendingToggle = nil
+      pendingSettleSince = nil
+    end
+  end
+  if type(snap.summary) == "table" then
+    summary = snap.summary
+  end
+  if type(snap.intervals) == "table" then
+    local nextIntervals = snap.intervals
     if pendingEdit ~= nil then
       local target = normalizedClockText(pendingEdit.value)
       if target ~= nil then
-        for _, rows in pairs(val) do
+        for _, rows in pairs(nextIntervals) do
           for _, row in ipairs(rows) do
-            if row.id == pendingEdit.id then
-              local epoch = pendingEdit.field == "start" and row.startEpoch or row.endEpoch
-              if epoch ~= nil and clockText(epoch) == target then
-                pendingEdit = nil
-              end
+            local epoch = pendingEdit.field == "start" and row.startEpoch or row.endEpoch
+            if row.id == pendingEdit.id and epoch ~= nil and clockText(epoch) == target then
+              pendingEdit = nil
               break
             end
           end
@@ -747,34 +807,60 @@ noctalia.state.watch("tw_intervals", function(val)
         end
       end
     end
-    if deleting ~= nil and findInterval(deleting.date, deleting.id, val) == nil then
-      if noctalia.getConfig("animations_enabled") ~= false then
+    if deleting ~= nil and findIntervalByEpoch(deleting.date, deleting, nextIntervals) == nil then
+      if animationsEnabled() then
         fadingDelete = { date = deleting.date, row = deleting.row, elapsedMs = 0 }
       end
       deleting = nil
     end
-    intervals = val
-    render()
+    intervals = nextIntervals
   end
+end
+
+noctalia.state.watch("tw_snapshot", function(snap)
+  applySnapshot(snap)
+  render()
 end)
 
--- The precision setting is read at render time, so a change in Settings only
--- needs a re-render to show up.
+noctalia.state.watch("tw_action", function(val)
+  if type(val) ~= "table" then
+    return
+  end
+  action = val
+  if val.running == true then
+    pendingSettleSince = nil
+  elseif pendingToggle ~= nil and pendingSettleSince == nil then
+    pendingSettleSince = noctalia.nowMs()
+  end
+  if (val.action == "start" or val.action == "stop") and val.running ~= true and val.success == false then
+    pendingToggle = nil
+    pendingSettleSince = nil
+  end
+  if val.action == "modify" and val.running ~= true and val.success == false then
+    pendingEdit = nil
+  end
+  if deleting ~= nil and val.action == "delete" and val.running ~= true then
+    if val.success == true and animationsEnabled() and findIntervalByEpoch(deleting.date, deleting, intervals) == nil then
+      fadingDelete = { date = deleting.date, row = deleting.row, elapsedMs = 0 }
+    end
+    deleting = nil
+  end
+  render()
+end)
+
 function onConfigChanged()
   render()
 end
 
 function onOpen(context)
   panelIsOpen = true
-  -- A panel reopened later should read today, not sit in whatever cell was
-  -- left mid-edit on whichever day was being inspected when it was dismissed.
-  -- A YYYY-MM-DD context opens straight on that day instead, so a keybind or
-  -- `noctalia msg panel-open pschmitt/timewarrior:panel 2026-09-01` can land
-  -- on the day it means.
+  applySnapshot(noctalia.state.get("tw_snapshot"))
+  local currentAction = noctalia.state.get("tw_action")
+  action = type(currentAction) == "table" and currentAction or nil
+
   editing = nil
+  pendingEdit = nil
   breakdownExpanded = false
-  -- A reopened panel shows the tracker's real state unless a command is still
-  -- running (its busy state covers that).
   if action == nil or action.running ~= true then
     pendingToggle = nil
   end
@@ -793,27 +879,30 @@ end
 function onClose()
   panelIsOpen = false
   panel.setNeedsFrameTick(false)
+  panel.setWantsSecondTicks(false)
+end
+
+function update()
+  if not panelIsOpen then
+    panel.setWantsSecondTicks(false)
+    return
+  end
+  if checkTimeouts() then
+    render()
+  end
 end
 
 function onFrameTick(deltaMs)
-  if pendingSettleSince ~= nil and noctalia.nowMs() - pendingSettleSince >= SETTLE_MS then
-    pendingToggle = nil
-    pendingSettleSince = nil
-    render()
-  end
+  local changed = checkTimeouts()
   if not animationActive() then
-    panel.setNeedsFrameTick(pendingSettleSince ~= nil)
+    panel.setNeedsFrameTick(false)
+    if changed then
+      render()
+    end
     return
   end
-  local elapsed = tonumber(deltaMs) or SYNC_FRAME_INTERVAL_MS
-  syncElapsedMs += elapsed
-  -- The tick fires every display frame, but the spinner image only advances
-  -- every SYNC_FRAME_INTERVAL_MS and the busy glyph every
-  -- BUSY_GLYPH_INTERVAL_MS. Rebuilding the whole tree on the frames in
-  -- between measurably costs CPU (about 11% of a core while syncing), so only
-  -- render when something visible changed. The delete fade changes opacity
-  -- every frame and so always renders.
-  local changed = false
+
+  local elapsed = tonumber(deltaMs) or SPIN_INTERVAL_MS
   if fadingDelete ~= nil then
     fadingDelete.elapsedMs += elapsed
     if fadingDelete.elapsedMs >= deleteFadeDurationMs then
@@ -821,64 +910,30 @@ function onFrameTick(deltaMs)
     end
     changed = true
   end
-  if action ~= nil and action.running == true then
+  if (action ~= nil and action.running == true) or deleting ~= nil then
     glyphElapsedMs += elapsed
     if glyphElapsedMs >= BUSY_GLYPH_INTERVAL_MS then
       glyphElapsedMs = glyphElapsedMs % BUSY_GLYPH_INTERVAL_MS
       glyphFrame = glyphFrame % #BUSY_GLYPH_FRAMES + 1
       changed = true
     end
-    if syncElapsedMs >= SYNC_FRAME_INTERVAL_MS then
-      syncElapsedMs = syncElapsedMs % SYNC_FRAME_INTERVAL_MS
-      syncFrame = (syncFrame + 1) % SYNC_FRAME_COUNT
+    spinElapsedMs += elapsed
+    if spinElapsedMs >= SPIN_INTERVAL_MS then
+      spinElapsedMs = spinElapsedMs % SPIN_INTERVAL_MS
+      spinAngle = (spinAngle + SPIN_STEP_DEG) % 360
       changed = true
     end
   end
-  if changed then render() end
+  if changed then
+    render()
+  end
 end
-
-noctalia.state.watch("tw_status", function(val)
-  if type(val) == "table" then
-    status = val
-    if (pendingToggle == "start" and val.active == true) or (pendingToggle == "stop" and val.active == false) then
-      pendingToggle = nil
-      pendingSettleSince = nil
-    end
-    render()
-  end
-end)
-
-noctalia.state.watch("tw_action", function(val)
-  if type(val) == "table" then
-    action = val
-    if val.running == true then
-      pendingSettleSince = nil
-    elseif pendingToggle ~= nil and pendingSettleSince == nil then
-      pendingSettleSince = noctalia.nowMs()
-    end
-    if (val.action == "start" or val.action == "stop") and val.running ~= true and val.success == false then
-      pendingToggle = nil
-      pendingSettleSince = nil
-    end
-    if val.action == "modify" and val.running ~= true and val.success == false then
-      pendingEdit = nil
-    end
-    if deleting ~= nil and val.action == "delete" and val.running ~= true and val.success == false then
-      deleting = nil
-    end
-    render()
-  end
-end)
-
-render()
 
 function onSettings()
   noctalia.openSettings()
 end
 
 function onSync()
-  -- Same optimistic feedback as the toggle: the service publishes its own
-  -- "tw_action" a moment later.
   pendingToggle = nil
   action = { action = "sync", running = true, message = "" }
   render()
@@ -886,8 +941,6 @@ function onSync()
 end
 
 function onToggle()
-  -- Optimistic local feedback: the service publishes its own "tw_action"
-  -- moments later, but the click should look like it landed immediately.
   pendingToggle = status.active and "stop" or "start"
   action = { action = pendingToggle, running = true, message = "" }
   render()

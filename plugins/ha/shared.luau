@@ -89,6 +89,8 @@ function M.glyphFor(domain, override, state)
 end
 
 local ON_STATES = {
+  -- climate entities report their HVAC mode instead of "on"
+  heat = true, cool = true, heat_cool = true, auto = true, dry = true, fan_only = true,
   on = true, open = true, unlocked = true, home = true, playing = true,
   cleaning = true, detected = true, active = true, running = true,
   spinning = true, rinsing = true, reserved = true, rinse_hold = true,
@@ -225,8 +227,6 @@ end
 -- the same thing.
 function M.statusText(entity)
   local domain = M.domainOf(entity.entity_id)
-  -- A cached search result may not have fetched the entity's live state yet.
-  -- That is different from Home Assistant explicitly reporting unavailable.
   if entity.state ~= nil and M.isUnavailable(entity.state) then return "unavailable" end
   local state = entity.display_state or entity.state or "—"
   local on = M.isOn(entity.state)
@@ -330,7 +330,23 @@ function M.matchScore(entityId, name, section, state, pq)
           if pSt then
             totalScore = totalScore + (200 - pSt)
           else
-            return nil
+            -- Native subsequence fuzzy match fallback via Noctalia's matcher.
+            local fName = nm ~= "" and noctalia.fuzzyScore(term, nm) or nil
+            if fName ~= nil then
+              totalScore = totalScore + 150 + fName
+            else
+              local fEid = eid ~= "" and noctalia.fuzzyScore(term, eid) or nil
+              if fEid ~= nil then
+                totalScore = totalScore + 100 + fEid
+              else
+                local fSec = sec and noctalia.fuzzyScore(term, sec) or nil
+                if fSec ~= nil then
+                  totalScore = totalScore + 50 + fSec
+                else
+                  return nil
+                end
+              end
+            end
           end
         end
       end
@@ -398,6 +414,37 @@ function M.isNumericEntity(entity)
     return true
   end
   return false
+end
+
+-- Pure civil-calendar epoch calculation (Howard Hinnant's algorithm): converts
+-- UTC or fixed-offset ISO-8601 timestamps to Unix epoch seconds without DST bugs.
+local function daysFromCivil(year, month, day)
+  if month <= 2 then year -= 1 end
+  local era = math.floor(year / 400)
+  local yoe = year - era * 400
+  local doy = math.floor((153 * (month + (month > 2 and -3 or 9)) + 2) / 5) + day - 1
+  local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+  return era * 146097 + doe - 719468
+end
+
+function M.parseIsoTimestamp(ts)
+  if type(ts) ~= "string" then return nil end
+  local year, month, day, hour, minute, second, zone = ts:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)(.*)$")
+  if not year then return nil end
+  local y, mo, d = tonumber(year), tonumber(month), tonumber(day)
+  local h, mi, s = tonumber(hour), tonumber(minute), tonumber(second)
+  if not y or not mo or not d or not h or not mi or not s then return nil end
+  local tz = (zone or ""):gsub("^%.%d+", "")
+  if tz == "Z" or tz == "z" then
+    return daysFromCivil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s
+  end
+  local sign, zoneHour, zoneMinute = tz:match("^([+-])(%d%d):?(%d%d)$")
+  if sign then
+    local offset = (tonumber(zoneHour) * 3600) + (tonumber(zoneMinute) * 60)
+    if sign == "-" then offset = -offset end
+    return daysFromCivil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s - offset
+  end
+  return os.time({ year = y, month = mo, day = d, hour = h, min = mi, sec = s })
 end
 
 return M

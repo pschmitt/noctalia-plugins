@@ -8,7 +8,7 @@
 id = "pschmitt/syncthing"
 name = "Syncthing"
 version = "2.7.0"
-plugin_api = 42
+plugin_api = 63
 author = "pschmitt (fork of Marco Ziliani's rylos/syncthing)"
 license = "MIT"
 dependencies = ["syncthing", "gio", "xdg-open", "qrencode"]
@@ -31,6 +31,7 @@ type = "string"
 label_key = "settings.api_key.label"
 description_key = "settings.api_key.description"
 default = ""
+secret = true
 
 [[setting]]
 key = "config_path"
@@ -83,7 +84,7 @@ key = "paused_color"
 type = "color"
 label_key = "settings.paused_color.label"
 description_key = "settings.paused_color.description"
-default = "outline"
+default = "outline_variant"
 
 [[setting]]
 key = "disconnected_color"
@@ -118,7 +119,7 @@ key = "unconfigured_color"
 type = "color"
 label_key = "settings.unconfigured_color.label"
 description_key = "settings.unconfigured_color.description"
-default = "outline"
+default = "outline_variant"
 
 [[setting]]
 key = "notify_events"

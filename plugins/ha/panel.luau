@@ -5,34 +5,31 @@ local shared = require("./shared.luau")
 local panelOpen = false
 local view = "list" -- "list" | "browse" | "details"
 
-local configuredEntities = noctalia.state.get("ha.configured") or {}
-local sections = noctalia.state.get("ha.sections") or {}
-local entityRemotes = noctalia.state.get("ha.entity_remotes") or {}
-local panelControls = noctalia.state.get("ha.panel_controls") or {}
-local domainControls = noctalia.state.get("ha.domain_controls") or {}
-local favoritePositions = noctalia.state.get("ha.favorite_positions") or {}
-local entityCache = noctalia.state.get("ha.entity_cache") or {}
-local entityCacheIds = {}
-local entityCacheScanGeneration = nil
-local entityCacheScanRows = {}
-local entityCacheScanIds = {}
-local entityCacheLoading = noctalia.state.get("ha.entity_cache_loading") == true
-local entityCacheError = noctalia.state.get("ha.entity_cache_error") or ""
+local configuredEntities = {}
+local sections = {}
+local entityRemotes = {}
+local panelControls = {}
+local domainControls = {}
+local favoritePositions = {}
+local entities = {}
+local hidden = {}
+local sectionVisibility = {}
+local errorMessage = ""
+local lastRefreshedAt = nil
+
 local entitySearchLoading = noctalia.state.get("ha.entity_search_loading") == true
 local entitySearchError = noctalia.state.get("ha.entity_search_error") or ""
 local liveSearchEntities = {}
 local liveSearchResults = nil
-local entities = noctalia.state.get("ha.entities") or {}
-local hidden = noctalia.state.get("ha.hidden") or {}
-local sectionVisibility = noctalia.state.get("ha.section_visibility") or {}
-local errorMessage = noctalia.state.get("ha.error") or ""
-local lastRefreshedAt = noctalia.state.get("ha.refreshed_at")
 
 local domainFilter = "all"
 local areaFilter = "all"
 local areas = noctalia.state.get("ha.areas") or {} -- {id, name}, from Home Assistant's own area registry
 local searchText = ""
 local listSearchText = ""
+local pendingSearchQuery = nil
+local searchDebounceMs = 0
+local SEARCH_DEBOUNCE_MS = 180
 local focusListSearch = false
 local focusBrowseSearch = false
 local listSearchFocusRevision = 0
@@ -41,6 +38,12 @@ local visibleItems = {}
 local selectedItemIndex = nil
 local collapsedSections = {}
 local editMode = false
+local editingEntityId = nil
+local editingLabelDraft = ""
+local editingSectionIndex = nil
+local editingSectionDraft = ""
+local addingSection = false
+local addingSectionDraft = ""
 local browseRows = {}
 local browseOffset = 0
 local browseMore = false
@@ -63,7 +66,30 @@ local history = noctalia.state.get("ha.history") or {}
 local historyLoading = false
 local historyErrorMessage = noctalia.state.get("ha.history_error") or ""
 local historyHover = nil
+
 local CARD_STYLE = { fill = "surface_container/0.58", radius = 12, padding = 10, gap = 2 }
+local LIGHT_COLOR_SWATCHES = {
+  "#FFFFFF", "#FFF1E0", "#FFD2A1", "#FFB46B",
+  "#EF4444", "#F97316", "#EAB308", "#22C55E",
+  "#06B6D4", "#3B82F6", "#8B5CF6", "#EC4899",
+}
+
+local ENTITY_DRAG_TYPE = "ha-entity"
+local SECTION_DRAG_TYPE = "ha-section"
+local animationAngle = 0
+local animationElapsedMs = 0
+local ANIMATION_STEP_DEG = 20
+local ANIMATION_STEP_MS = 55
+local OTHER_RESULT_LIMIT = 25
+
+-- Optimistic / pending state per entity_id until HA confirms or timeout fires.
+local PENDING_TIMEOUT_MS = 5000
+local BUSY_GLYPHS = { "hourglass-empty", "hourglass-low", "hourglass-high", "hourglass" }
+local BUSY_INTERVAL_MS = 200
+local pendingActions = {}
+local busyFrame = 1
+local busyElapsedMs = 0
+local colorPreviews = {}
 
 local function sectionHeading(glyph, text, fontSize)
   return ui.row({ align = "center", gap = 6 }, {
@@ -72,64 +98,98 @@ local function sectionHeading(glyph, text, fontSize)
   })
 end
 
-local ENTITY_DRAG_TYPE = "ha-entity"
-local SECTION_DRAG_TYPE = "ha-section"
-local animationFrame = 0
-local animationElapsedMs = 0
-local ANIMATION_FRAME_COUNT = 24
-local ANIMATION_FRAME_INTERVAL_MS = 30
-local OTHER_RESULT_LIMIT = 25
-
--- Forward-declared: referenced by action handlers defined before its real
--- body below (they only ever run after the whole script has loaded once, so
--- this only needs to resolve as an upvalue, not have a body yet).
-local render
-local renderPending = false
-
-local function requestRender()
-  if not panelOpen or renderPending then return end
-  renderPending = true
-  panel.setNeedsFrameTick(true)
+-- Prune collapsedSections entries only for sections that no longer exist.
+local function pruneCollapsedSections()
+  local validKeys = {}
+  for index, section in ipairs(sections) do
+    validKeys[tostring(index) .. ":" .. tostring(section.name)] = true
+  end
+  for key in pairs(collapsedSections) do
+    if not validKeys[key] then collapsedSections[key] = nil end
+  end
 end
 
-local function rememberCachedRows(rows, target, seen)
-  local maxRows = 500
-  for _, row in ipairs(rows or {}) do
-    if #target >= maxRows then break end
-    if type(row) == "table" and type(row.entity_id) == "string" and row.entity_id ~= "" and not seen[row.entity_id] then
-      if not row._eid_lower then
-        row._eid_lower = row.entity_id:lower()
+local function applyLayout(layout)
+  if type(layout) ~= "table" then return end
+  configuredEntities = type(layout.configured) == "table" and layout.configured or {}
+  sections = type(layout.sections) == "table" and layout.sections or {}
+  entityRemotes = type(layout.entity_remotes) == "table" and layout.entity_remotes or {}
+  panelControls = type(layout.panel_controls) == "table" and layout.panel_controls or {}
+  domainControls = type(layout.domain_controls) == "table" and layout.domain_controls or {}
+  favoritePositions = type(layout.favorite_positions) == "table" and layout.favorite_positions or {}
+  pruneCollapsedSections()
+end
+
+local function reconcilePendingFromEntities(rows)
+  if next(pendingActions) == nil then return end
+  local now = noctalia.nowMs()
+  local byId = {}
+  for _, row in ipairs(rows or {}) do byId[row.entity_id] = row end
+  for entityId, entry in pairs(pendingActions) do
+    local row = byId[entityId]
+    if now - entry.since >= PENDING_TIMEOUT_MS then
+      pendingActions[entityId] = nil
+    elseif row then
+      if entry.checked ~= nil and shared.isOn(row.state) == entry.checked then
+        pendingActions[entityId] = nil
+      elseif entry.action == "oscillate" and row.oscillating ~= entry.initialOscillating then
+        pendingActions[entityId] = nil
+      elseif entry.checked == nil and entry.action ~= "oscillate" and row.state ~= entry.initialState then
+        pendingActions[entityId] = nil
       end
-      if not row._name_lower then
-        row._name_lower = (row.name or row.entity_id):lower()
-      end
-      target[#target + 1] = row
-      seen[row.entity_id] = true
     end
   end
 end
 
-local initialEntityCache = entityCache
-entityCache = {}
-rememberCachedRows(initialEntityCache, entityCache, entityCacheIds)
+local function reconcilePendingFromDetails(detailObj)
+  if type(detailObj) ~= "table" or type(detailObj.entity_id) ~= "string" then return end
+  local entry = pendingActions[detailObj.entity_id]
+  if not entry then return end
+  local now = noctalia.nowMs()
+  local attrs = detailObj.attributes or {}
+  if now - entry.since >= PENDING_TIMEOUT_MS then
+    pendingActions[detailObj.entity_id] = nil
+  elseif entry.checked ~= nil and shared.isOn(detailObj.state) == entry.checked then
+    pendingActions[detailObj.entity_id] = nil
+  elseif entry.action == "oscillate" and attrs.oscillating ~= entry.initialOscillating then
+    pendingActions[detailObj.entity_id] = nil
+  elseif entry.checked == nil and entry.action ~= "oscillate" and detailObj.state ~= entry.initialState then
+    pendingActions[detailObj.entity_id] = nil
+  end
+end
 
-local commandSerial = 0
+local function applyStatus(status)
+  if type(status) ~= "table" then return end
+  entities = type(status.entities) == "table" and status.entities or {}
+  hidden = type(status.hidden) == "table" and status.hidden or {}
+  sectionVisibility = type(status.section_visibility) == "table" and status.section_visibility or {}
+  errorMessage = type(status.error) == "string" and status.error or ""
+  lastRefreshedAt = status.refreshed_at
+  reconcilePendingFromEntities(entities)
+end
 
--- The nonce keeps two identical commands (toggling the same entity twice)
--- distinct state values, so the service's watcher always sees the second.
-local function sendCommand(command)
-  commandSerial += 1
-  command.n = tostring(noctalia.nowMs()) .. "-" .. tostring(commandSerial)
-  noctalia.state.set("ha.command", command)
+applyLayout(noctalia.state.get("ha.layout"))
+applyStatus(noctalia.state.get("ha.status"))
+
+-- Forward-declared: referenced by action handlers defined before its real
+-- body below.
+local render
+local renderPending = false
+
+local function hasPendingActions()
+  return next(pendingActions) ~= nil
 end
 
 local function animationsEnabled()
   return noctalia.getConfig("animations_enabled") ~= false
 end
 
--- entityIcon asks this once per fan row, and every frame tick asks it again,
--- so the scan over all entities is remembered per entities table (the watcher
--- replaces the table on every update, never mutates it).
+local function pendingGlyph()
+  if animationsEnabled() then return BUSY_GLYPHS[busyFrame] end
+  return "hourglass"
+end
+
+-- Memoize fan animation check per entities table identity.
 local animatedFanSource = nil
 local animatedFanFound = false
 
@@ -149,22 +209,65 @@ local function panelAnimationActive()
   return animatedFanFound
 end
 
+local function needsFrameTick()
+  if not panelOpen then return false end
+  return renderPending
+    or panelAnimationActive()
+    or pendingSearchQuery ~= nil
+    or (hasPendingActions() and animationsEnabled())
+end
+
+local function syncPanelTicks()
+  panel.setNeedsFrameTick(needsFrameTick())
+  panel.setWantsSecondTicks(panelOpen and hasPendingActions() and not animationsEnabled())
+end
+
+local function requestRender()
+  if not panelOpen then return end
+  if not renderPending then
+    renderPending = true
+    panel.setNeedsFrameTick(true)
+  end
+end
+
+local commandSerial = 0
+
+-- The nonce keeps two identical commands (toggling the same entity twice)
+-- distinct state values, so the service's watcher always sees the second.
+local function sendCommand(command)
+  commandSerial += 1
+  command.n = tostring(noctalia.nowMs()) .. "-" .. tostring(commandSerial)
+  noctalia.state.set("ha.command", command)
+end
+
+local function beginPending(entity, opts)
+  if type(entity) ~= "table" or type(entity.entity_id) ~= "string" then return end
+  pendingActions[entity.entity_id] = {
+    checked = opts and opts.checked,
+    initialState = entity.state,
+    initialOscillating = entity.oscillating,
+    action = opts and opts.action or "action",
+    since = noctalia.nowMs(),
+  }
+  syncPanelTicks()
+  requestRender()
+end
+
 local function entityIcon(entity, size)
   local domain = shared.domainOf(entity.entity_id)
   local hasOverride = type(entity.icon) == "string" and entity.icon ~= ""
   if domain == "fan" and not hasOverride and shared.isOn(entity.state) and panelAnimationActive() then
-    return ui.image({
-      path = string.format("assets/fan-propeller-%02d.png", animationFrame),
-      width = size,
-      height = size,
-      fit = "contain",
+    return ui.glyph({
+      name = "propeller",
+      size = size,
+      color = shared.iconColor(entity),
+      rotation = animationAngle,
     })
   end
   return ui.glyph({ name = shared.glyphFor(domain, entity.icon, entity.state), size = size, color = shared.iconColor(entity) })
 end
 
--- Browse rows look entities up one by one, so the lookup goes through an
--- index built once per entities table instead of scanning the list per row.
+-- Memoized lookup index per entities table identity.
 local entityIndexSource = nil
 local entityIndex = {}
 
@@ -178,6 +281,19 @@ local function findConfiguredEntity(entityId)
     end
   end
   return entityIndex[entityId] or liveSearchEntities[entityId]
+end
+
+-- Memoized configured-entity set per configuredEntities identity.
+local configuredSetSource = nil
+local configuredSetCache = {}
+
+local function configuredSet()
+  if configuredSetSource ~= configuredEntities then
+    configuredSetSource = configuredEntities
+    configuredSetCache = {}
+    for _, id in ipairs(configuredEntities) do configuredSetCache[id] = true end
+  end
+  return configuredSetCache
 end
 
 -- navigation: "push" remembers the current details page so back returns to
@@ -205,6 +321,7 @@ local function openDetails(entityId, navigation)
   historyLoading = true
   historyErrorMessage = ""
   historyHover = nil
+  colorPreviews = {}
   requestRender()
   sendCommand({ action = "details", entity_id = entityId })
 end
@@ -240,17 +357,6 @@ local function handleSelectOrOpen()
   end
 end
 
-local function configuredSet()
-  local set = {}
-  for _, id in ipairs(configuredEntities) do set[id] = true end
-  return set
-end
-
--- The curated subset of shared.BROWSABLE_DOMAINS worth a dedicated option in a
--- 420px panel; the rest stay reachable via free-text search (e.g. "camera.")
--- once results are on screen. Every entry here must still be one of
--- shared.BROWSABLE_DOMAINS -- that list is also the interpolation whitelist
--- service.luau's browseSource() checks against.
 local PANEL_DOMAIN_CHIPS = {
   "light", "switch", "script", "automation", "scene", "fan", "lock", "cover",
   "climate", "media_player", "sensor", "binary_sensor", "input_boolean", "camera",
@@ -317,6 +423,7 @@ local function searchDomainToken(domain, onClick)
     radius = 6,
     paddingH = 6,
     paddingV = 2,
+    tooltip = "Click to clear domain filter",
     onClick = onClick,
   }, {
     ui.label({ text = domain, color = "primary", fontSize = 10, fontWeight = "semibold" }),
@@ -343,7 +450,7 @@ local function searchBox(query, focusRevision, focus, onChange, onDomainClick, o
     align = "center",
     gap = 6,
     fill = "surface_container/0.35",
-    border = "outline/0.45",
+    border = "outline_variant/0.45",
     borderWidth = 1,
     radius = 8,
     paddingH = 8,
@@ -365,22 +472,94 @@ local function normalizeSearchInput(value)
   return (value or ""):gsub(EMPTY_SEARCH_SUFFIX, "")
 end
 
+-- ── Context menu (API 28) ────────────────────────────────────────────────────
+
+local function editButtonHidden()
+  return noctalia.getConfig("panel_hide_edit_button") == true
+end
+
+local function preservePanelState()
+  return noctalia.getConfig("panel_preserve_state") == true
+end
+
+local function startRename(entity)
+  editingEntityId = entity.entity_id
+  editingLabelDraft = entity.name or entity.entity_id
+  editingSectionIndex = nil
+  requestRender()
+end
+
+local function openEntityContextMenu(entity, isOther)
+  local items = {
+    { kind = "header", label = entity.name or entity.entity_id },
+    { id = "details", label = "Details" },
+    { id = "open_ha", label = "Open in Home Assistant" },
+    { id = "copy_id", label = "Copy entity ID" },
+  }
+  if isOther then
+    items[#items + 1] = { kind = "separator" }
+    items[#items + 1] = { id = "add", label = "Add to dashboard" }
+  elseif not editButtonHidden() then
+    items[#items + 1] = { kind = "separator" }
+    items[#items + 1] = { id = "rename", label = "Rename" }
+    items[#items + 1] = { id = "remove", label = "Remove" }
+  end
+  panel.openContextMenu({
+    items = items,
+    onActivate = "onEntityContextMenuAction",
+    context = entity.entity_id,
+  })
+end
+
+function onEntityContextMenuAction(actionId, entityId)
+  if type(entityId) ~= "string" or entityId == "" then return end
+  if actionId == "details" then
+    openDetails(entityId)
+  elseif actionId == "open_ha" then
+    sendCommand({ action = "open_entity", entity_id = entityId })
+  elseif actionId == "copy_id" then
+    if noctalia.copyToClipboard(entityId, "text/plain") then
+      noctalia.notify("Home Assistant", "Copied " .. entityId .. " to clipboard")
+    else
+      noctalia.notifyError("Home Assistant", "Could not copy " .. entityId .. " to clipboard")
+    end
+  elseif actionId == "rename" then
+    if editButtonHidden() then return end
+    local entity = findConfiguredEntity(entityId) or { entity_id = entityId, name = entityId }
+    startRename(entity)
+  elseif actionId == "remove" then
+    if editButtonHidden() then return end
+    sendCommand({ action = "remove", entity_id = entityId })
+  elseif actionId == "add" then
+    sendCommand({ action = "add", entity_id = entityId })
+  end
+end
+
 -- ── "My entities" view ───────────────────────────────────────────────────────
 
--- entity_id -> previewed 0-100 slider value while a brightness/fan-speed drag
--- is in progress. entities gets replaced wholesale on every ha.entities
--- update, so this has to live outside that table (same pattern fan-control's
--- panel uses for its own speed slider).
 local sliderPreviews = {}
 
-local function coverButtons(entity)
-  local function press(command)
-    return function() sendCommand({ action = "cover", entity_id = entity.entity_id, command = command }) end
+local function coverButtons(entity, onRightClick)
+  local pending = pendingActions[entity.entity_id]
+  local function button(glyph, tooltip, command)
+    local isBusy = pending ~= nil and pending.action == ("cover:" .. command)
+    return ui.button({
+      glyph = isBusy and pendingGlyph() or glyph,
+      variant = "ghost",
+      controlSize = "sm",
+      tooltip = isBusy and "Sending…" or tooltip,
+      enabled = not isBusy,
+      onClick = function()
+        beginPending(entity, { action = "cover:" .. command })
+        sendCommand({ action = "cover", entity_id = entity.entity_id, command = command })
+      end,
+      onRightClick = onRightClick,
+    })
   end
   return ui.row({ gap = 2 }, {
-    ui.button({ glyph = "arrow-up", variant = "ghost", controlSize = "sm", tooltip = "Open", onClick = press("open") }),
-    ui.button({ glyph = "player-stop", variant = "ghost", controlSize = "sm", tooltip = "Stop", onClick = press("stop") }),
-    ui.button({ glyph = "arrow-down", variant = "ghost", controlSize = "sm", tooltip = "Close", onClick = press("close") }),
+    button("arrow-up", "Open", "open"),
+    button("player-stop", "Stop", "stop"),
+    button("arrow-down", "Close", "close"),
   })
 end
 
@@ -405,8 +584,9 @@ local function defaultControlTooltip(serviceName)
   return service and (service:gsub("_", " ")) or serviceName
 end
 
-local function customPanelControls(entity)
+local function customPanelControls(entity, onRightClick)
   if entity.panel_controls == nil then return nil end
+  local pending = pendingActions[entity.entity_id]
   local buttons = {}
   for _, control in ipairs(entity.panel_controls) do
     local serviceName = type(control) == "string" and control or control.service
@@ -414,25 +594,25 @@ local function customPanelControls(entity)
       local glyph = type(control) == "table" and control.glyph or nil
       local tooltip = type(control) == "table" and control.tooltip or nil
       local data = type(control) == "table" and control.data or nil
+      local actionKey = "custom:" .. serviceName
+      local isBusy = pending ~= nil and pending.action == actionKey
       buttons[#buttons + 1] = ui.button({
-        glyph = glyph or defaultControlGlyph(serviceName),
+        glyph = isBusy and pendingGlyph() or (glyph or defaultControlGlyph(serviceName)),
         variant = "ghost",
         controlSize = "sm",
-        tooltip = tooltip or defaultControlTooltip(serviceName),
+        tooltip = isBusy and "Sending…" or (tooltip or defaultControlTooltip(serviceName)),
+        enabled = not isBusy,
         onClick = function()
+          beginPending(entity, { action = actionKey })
           sendCommand({ action = "panel_service", entity_id = entity.entity_id, service = serviceName, data = data })
         end,
+        onRightClick = onRightClick,
       })
     end
   end
   return #buttons > 0 and ui.row({ gap = 2 }, buttons) or nil
 end
 
--- Shared by brightnessSlider/fanSlider: `value01to100` is what's currently
--- known (from the last refresh, converted to 0-100), overridden by a preview
--- while dragging. onChange previews and re-renders on every tick; onDragEnd
--- is the only point that actually calls Home Assistant, so a drag never
--- floods it with a request per pixel moved.
 local function previewSlider(entity, value01to100, commit, previewName)
   local previewKey = entity.entity_id .. (previewName and (":" .. previewName) or "")
   local previewed = sliderPreviews[previewKey]
@@ -462,20 +642,49 @@ local function coverPositionSlider(entity)
   end)
 end
 
+-- API 60 ui.segmented for cover favorite positions (falls back to a button when
+-- only a single favorite is configured).
 local function coverFavoriteButtons(entity)
-  local buttons = {}
-  for _, position in ipairs(entity.favorite_positions or {}) do
-    buttons[#buttons + 1] = ui.button({
-      text = tostring(position) .. "%",
-      variant = tonumber(entity.position) == position and "primary" or "ghost",
-      controlSize = "sm",
-      tooltip = "Move to " .. tostring(position) .. "%",
-      onClick = function()
-        sendCommand({ action = "set_cover_position", entity_id = entity.entity_id, value = position })
-      end,
+  local positions = entity.favorite_positions
+  if type(positions) ~= "table" or #positions == 0 then return nil end
+  if #positions == 1 then
+    local position = positions[1]
+    return ui.row({ gap = 2 }, {
+      ui.button({
+        text = tostring(position) .. "%",
+        variant = tonumber(entity.position) == position and "primary" or "ghost",
+        controlSize = "sm",
+        tooltip = "Move to " .. tostring(position) .. "%",
+        onClick = function()
+          sendCommand({ action = "set_cover_position", entity_id = entity.entity_id, value = position })
+        end,
+      }),
     })
   end
-  return #buttons > 0 and ui.row({ gap = 2 }, buttons) or nil
+  local options = {}
+  local selectedIndex = nil
+  local currentPos = tonumber(entity.position)
+  for index, position in ipairs(positions) do
+    options[#options + 1] = {
+      label = tostring(position) .. "%",
+      value = tostring(position),
+      tooltip = "Move to " .. tostring(position) .. "%",
+    }
+    if currentPos ~= nil and math.floor(currentPos + 0.5) == position then
+      selectedIndex = index - 1
+    end
+  end
+  return ui.segmented({
+    key = "ha-cover-favorites-" .. entity.entity_id,
+    options = options,
+    selectedIndex = selectedIndex,
+    onChange = function(_index, value)
+      local pos = tonumber(value)
+      if pos ~= nil then
+        sendCommand({ action = "set_cover_position", entity_id = entity.entity_id, value = pos })
+      end
+    end,
+  })
 end
 
 local function brightnessPercent(entity)
@@ -494,6 +703,13 @@ local function lightColorHex(entity)
     return string.format("#%02x%02x%02x", entity.rgb, entity.rgb_g, entity.rgb_b)
   end
   return "#ffffff"
+end
+
+local function parseHexRgb(color)
+  if type(color) ~= "string" then return nil end
+  local red, green, blue = color:match("^#(%x%x)(%x%x)(%x%x)")
+  if not red or not green or not blue then return nil end
+  return { tonumber(red, 16), tonumber(green, 16), tonumber(blue, 16) }
 end
 
 local function lightHasColor(entity)
@@ -522,13 +738,12 @@ end
 
 local function openLightColor(entity)
   noctalia.openColorPicker(lightColorHex(entity), function(color)
-    if type(color) ~= "string" then return end
-    local red, green, blue = color:match("^#(%x%x)(%x%x)(%x%x)$")
-    if not red or not green or not blue then return end
+    local rgb = parseHexRgb(color)
+    if not rgb then return end
     sendCommand({
       action = "set_color",
       entity_id = entity.entity_id,
-      color = { tonumber(red, 16), tonumber(green, 16), tonumber(blue, 16) },
+      color = rgb,
     })
   end)
 end
@@ -569,55 +784,76 @@ local function fanSlider(entity)
   end)
 end
 
-local function fanOscillationButton(entity)
+local function fanOscillationButton(entity, onRightClick)
   if entity.oscillating == nil or not shared.isOn(entity.state) then return nil end
+  local pending = pendingActions[entity.entity_id]
+  local isBusy = pending ~= nil and pending.action == "oscillate"
   return ui.button({
-    glyph = "arrows-left-right",
+    glyph = isBusy and pendingGlyph() or "arrows-left-right",
     variant = entity.oscillating and "primary" or "ghost",
     controlSize = "sm",
-    tooltip = entity.oscillating and "Stop oscillation" or "Start oscillation",
+    tooltip = isBusy and "Updating…" or (entity.oscillating and "Stop oscillation" or "Start oscillation"),
+    enabled = not isBusy,
     onClick = function()
+      beginPending(entity, { action = "oscillate" })
       sendCommand({ action = "oscillate", entity_id = entity.entity_id, value = not entity.oscillating })
     end,
+    onRightClick = onRightClick,
   })
 end
 
-local function fanDirectionButton(entity)
+-- API 60 ui.segmented for fan direction in details view.
+local function fanDirectionSegmented(entity)
   if not shared.fanSupportsDirection(entity) then return nil end
   local direction = tostring(entity.direction or "forward"):lower()
   if direction ~= "reverse" then direction = "forward" end
-  local nextDirection = direction == "forward" and "reverse" or "forward"
-  return ui.button({
-    glyph = "rotate-clockwise-2",
-    variant = "ghost",
-    controlSize = "sm",
-    tooltip = "Switch to " .. nextDirection .. " direction",
-    onClick = function()
-      sendCommand({ action = "direction", entity_id = entity.entity_id, value = nextDirection })
+  return ui.segmented({
+    key = "ha-fan-direction-" .. entity.entity_id,
+    options = {
+      { label = "Forward", value = "forward", glyph = "rotate-clockwise-2", tooltip = "Forward direction" },
+      { label = "Reverse", value = "reverse", glyph = "rotate-2", tooltip = "Reverse direction" },
+    },
+    selectedIndex = direction == "reverse" and 1 or 0,
+    onChange = function(_index, value)
+      if value == "forward" or value == "reverse" then
+        sendCommand({ action = "direction", entity_id = entity.entity_id, value = value })
+      end
     end,
   })
 end
 
-local function lockButtons(entity, includeOpen)
+local function lockButtons(entity, includeOpen, onRightClick)
   local locked = tostring(entity.state or ""):lower() == "locked"
+  local pending = pendingActions[entity.entity_id]
+  local lockAction = locked and "unlock" or "lock"
+  local isLockBusy = pending ~= nil and pending.action == ("lock:" .. lockAction)
   local buttons = {
     ui.button({
-      glyph = locked and "lock-open" or "lock",
+      glyph = isLockBusy and pendingGlyph() or (locked and "lock-open" or "lock"),
       variant = "ghost",
       controlSize = "sm",
-      tooltip = locked and "Unlock" or "Lock",
+      tooltip = isLockBusy and (locked and "Unlocking…" or "Locking…") or (locked and "Unlock" or "Lock"),
+      enabled = not isLockBusy,
       onClick = function()
-        sendCommand({ action = "lock", entity_id = entity.entity_id, command = locked and "unlock" or "lock" })
+        beginPending(entity, { action = "lock:" .. lockAction })
+        sendCommand({ action = "lock", entity_id = entity.entity_id, command = lockAction })
       end,
+      onRightClick = onRightClick,
     }),
   }
   if includeOpen and shared.lockSupportsOpen(entity) then
+    local isOpenBusy = pending ~= nil and pending.action == "lock:open"
     buttons[#buttons + 1] = ui.button({
-      glyph = "door-enter",
+      glyph = isOpenBusy and pendingGlyph() or "door-enter",
       variant = "ghost",
       controlSize = "sm",
-      tooltip = "Open door",
-      onClick = function() sendCommand({ action = "lock", entity_id = entity.entity_id, command = "open" }) end,
+      tooltip = isOpenBusy and "Opening…" or "Open door",
+      enabled = not isOpenBusy,
+      onClick = function()
+        beginPending(entity, { action = "lock:open" })
+        sendCommand({ action = "lock", entity_id = entity.entity_id, command = "open" })
+      end,
+      onRightClick = onRightClick,
     })
   end
   return ui.row({ gap = 2 }, buttons)
@@ -630,23 +866,30 @@ local function mediaVolumeSlider(entity)
   end)
 end
 
-local function mediaButton(entity, glyph, tooltip, command, value)
+local function mediaButton(entity, glyph, tooltip, command, value, onRightClick)
+  local pending = pendingActions[entity.entity_id]
+  local isBusy = pending ~= nil and pending.action == ("media:" .. command)
   return ui.button({
-    glyph = glyph,
+    glyph = isBusy and pendingGlyph() or glyph,
     variant = "ghost",
     controlSize = "sm",
-    tooltip = tooltip,
-    onClick = function() sendCommand({ action = "media", entity_id = entity.entity_id, command = command, value = value }) end,
+    tooltip = isBusy and "Sending…" or tooltip,
+    enabled = not isBusy,
+    onClick = function()
+      beginPending(entity, { action = "media:" .. command })
+      sendCommand({ action = "media", entity_id = entity.entity_id, command = command, value = value })
+    end,
+    onRightClick = onRightClick,
   })
 end
 
-local function mediaButtons(entity)
+local function mediaButtons(entity, onRightClick)
   local playGlyph = entity.state == "playing" and "player-pause" or "player-play"
   local muteGlyph = entity.volume_muted and "volume-off" or "volume-2"
   return ui.row({ gap = 2 }, {
-    mediaButton(entity, playGlyph, entity.state == "playing" and "Pause" or "Play", "play_pause"),
-    mediaButton(entity, muteGlyph, entity.volume_muted and "Unmute" or "Mute", "volume_mute", not entity.volume_muted),
-    mediaButton(entity, "power", "Turn media player on/off", "power"),
+    mediaButton(entity, playGlyph, entity.state == "playing" and "Pause" or "Play", "play_pause", nil, onRightClick),
+    mediaButton(entity, muteGlyph, entity.volume_muted and "Unmute" or "Mute", "volume_mute", not entity.volume_muted, onRightClick),
+    mediaButton(entity, "power", "Turn media player on/off", "power", nil, onRightClick),
   })
 end
 
@@ -683,28 +926,24 @@ local function remoteControls(entity)
   })
 end
 
--- The details endpoint returns Home Assistant's native state object rather
--- than the compact row shape used by the list refresh. Normalize the fields
--- the existing controls need so the details view can use the same controls
--- without making another request just to translate the response.
 local function detailsEntity()
   local attributes = details.attributes or {}
   local rgb = attributes.rgb_color
+  local id = details.entity_id or detailsEntityId
   return {
-    entity_id = details.entity_id or detailsEntityId,
+    entity_id = id,
     state = details.state,
     name = attributes.friendly_name,
     icon = attributes.icon,
-    remote = entityRemotes[details.entity_id or detailsEntityId],
+    remote = entityRemotes[id],
     brightness = attributes.brightness,
     percentage = attributes.percentage,
     oscillating = attributes.oscillating,
     direction = attributes.direction,
     supported_features = attributes.supported_features,
-    panel_controls = panelControls[details.entity_id or detailsEntityId]
-      or domainControls[shared.domainOf(details.entity_id or detailsEntityId)],
+    panel_controls = panelControls[id] or domainControls[shared.domainOf(id)],
     position = attributes.current_position,
-    favorite_positions = favoritePositions[details.entity_id or detailsEntityId],
+    favorite_positions = favoritePositions[id],
     volume_level = attributes.volume_level,
     volume_muted = attributes.is_volume_muted == true,
     media_title = attributes.media_title,
@@ -723,37 +962,33 @@ local function detailsEntity()
   }
 end
 
+-- Optimistic toggle: shows the new state immediately and stays pending until
+-- HA confirms or PENDING_TIMEOUT_MS elapses.
 local function entityToggle(entity)
   local unavailable = shared.isUnavailable(entity.state)
+  local pending = pendingActions[entity.entity_id]
+  local checked = (pending and pending.checked ~= nil) and pending.checked or shared.isOn(entity.state)
   return ui.toggle({
     key = "ha-toggle-" .. entity.entity_id,
     width = 44,
     height = 24,
-    checked = shared.isOn(entity.state),
-    enabled = not unavailable,
-    onChange = function() sendCommand({ action = "toggle", entity_id = entity.entity_id }) end,
+    checked = checked,
+    enabled = not unavailable and pending == nil,
+    onChange = function()
+      beginPending(entity, { checked = not checked, action = "toggle" })
+      sendCommand({ action = "toggle", entity_id = entity.entity_id })
+    end,
   })
 end
 
 local function detailToggleButtons(entity, domain)
   local buttons = {}
-  if domain == "light" and lightHasColor(entity) then
-    buttons[#buttons + 1] = ui.button({
-      glyph = "palette",
-      variant = "ghost",
-      controlSize = "sm",
-      tooltip = "Set light color",
-      onClick = function() openLightColor(entity) end,
-    })
-  end
   if domain == "fan" then
-    local directionButton = fanDirectionButton(entity)
-    if directionButton then buttons[#buttons + 1] = directionButton end
     local oscillationButton = fanOscillationButton(entity)
     if oscillationButton then buttons[#buttons + 1] = oscillationButton end
   end
   buttons[#buttons + 1] = entityToggle(entity)
-  return ui.row({ gap = 2 }, buttons)
+  return ui.row({ gap = 2, align = "center" }, buttons)
 end
 
 local function detailsControls(entity)
@@ -787,20 +1022,49 @@ local function detailsControls(entity)
 
   if domain == "light" then
     if shared.isOn(entity.state) and entity.brightness ~= nil then
+      local shownBrightness = sliderPreviews[entity.entity_id] or brightnessPercent(entity)
       rows[#rows + 1] = ui.row({ align = "center", gap = 6 }, {
         ui.row({ width = 28, align = "center" }, {
           ui.glyph({ name = "sun", size = 14, color = "on_surface_variant" }),
         }),
         brightnessSlider(entity),
+        ui.label({ text = tostring(shownBrightness) .. "%", width = 38, fontSize = 11, color = "on_surface_variant" }),
       })
     end
     local temperature = lightHasColorTemperature(entity) and lightColorTemperatureRow(entity) or nil
     if temperature then rows[#rows + 1] = temperature end
-  elseif domain == "fan" and shared.isOn(entity.state) and entity.percentage ~= nil then
-    rows[#rows + 1] = ui.row({ align = "center", gap = 6 }, {
-      ui.box({ width = 28, height = 1, fill = "on_surface/0" }),
-      fanSlider(entity),
-    })
+    -- API 41 inline color picker with swatches inside Light details view.
+    if lightHasColor(entity) then
+      local entityId = entity.entity_id
+      rows[#rows + 1] = ui.colorPicker({
+        key = "ha-details-color-" .. entityId,
+        value = colorPreviews[entityId] or lightColorHex(entity),
+        alpha = false,
+        inputs = "hex",
+        swatches = LIGHT_COLOR_SWATCHES,
+        onChange = function(color)
+          if type(color) == "string" then
+            colorPreviews[entityId] = color
+          end
+        end,
+        onChangeEnd = function(color)
+          colorPreviews[entityId] = nil
+          local rgb = parseHexRgb(color)
+          if rgb then
+            sendCommand({ action = "set_color", entity_id = entityId, color = rgb })
+          end
+        end,
+      })
+    end
+  elseif domain == "fan" then
+    local directionControl = fanDirectionSegmented(entity)
+    if directionControl then rows[#rows + 1] = directionControl end
+    if shared.isOn(entity.state) and entity.percentage ~= nil then
+      rows[#rows + 1] = ui.row({ align = "center", gap = 6 }, {
+        ui.box({ width = 28, height = 1, fill = "on_surface/0" }),
+        fanSlider(entity),
+      })
+    end
   elseif domain == "media_player" and entity.volume_level ~= nil then
     rows[#rows + 1] = ui.row({ align = "center", gap = 6 }, {
       ui.glyph({ name = entity.volume_muted and "volume-off" or "volume-2", size = 14, color = "on_surface_variant" }),
@@ -812,40 +1076,12 @@ local function detailsControls(entity)
   return ui.column({ gap = 6 }, rows)
 end
 
--- A single footer button (see footer() below) flips the whole list into
--- edit mode at once, rather than a per-row reveal toggle: every row's
--- rename/remove buttons show together, and its normal controls (toggle,
--- cover buttons, sliders) hide together, so edit mode reads as one clear
--- state instead of row-by-row guessing which one is "open".
-editMode = false
-local editingEntityId = nil
-local editingLabelDraft = ""
-local editingSectionIndex = nil
-local editingSectionDraft = ""
-local addingSection = false
-local addingSectionDraft = ""
-
-local function editButtonHidden()
-  return noctalia.getConfig("panel_hide_edit_button") == true
-end
-
-local function preservePanelState()
-  return noctalia.getConfig("panel_preserve_state") == true
-end
-
 local function toggleEditMode()
   if not editMode and editButtonHidden() then return end
   editMode = not editMode
   editingEntityId = nil
   editingSectionIndex = nil
   addingSection = false
-  requestRender()
-end
-
-local function startRename(entity)
-  editingEntityId = entity.entity_id
-  editingLabelDraft = entity.name or entity.entity_id
-  editingSectionIndex = nil
   requestRender()
 end
 
@@ -881,9 +1117,6 @@ local function nextSectionIndex(entityId)
   return current < #sections and current + 1 or 0
 end
 
--- Drop values use stable entity ids rather than numeric positions. This is
--- important for conditional rows: a hidden row must not shift the target when
--- the user drops an entity between two visible rows.
 local function entityDropValue(sectionIndex, beforeEntity)
   if beforeEntity and beforeEntity ~= "" then
     return "section:" .. tostring(sectionIndex) .. ":before:" .. beforeEntity
@@ -972,20 +1205,6 @@ local function saveAddSection()
   requestRender()
 end
 
-local function detailValue(value)
-  local text
-  if type(value) == "table" then
-    text = noctalia.json.encode(value)
-  elseif value == nil then
-    text = "—"
-  else
-    text = tostring(value)
-  end
-  text = text or "—"
-  if #text > 500 then text = text:sub(1, 497) .. "…" end
-  return text
-end
-
 local function detailClipboardValue(value)
   local text
   if type(value) == "table" then
@@ -996,6 +1215,20 @@ local function detailClipboardValue(value)
     text = tostring(value)
   end
   return text or "—"
+end
+
+local function detailValue(value)
+  local text = detailClipboardValue(value)
+  if #text > 500 then return text:sub(1, 497) .. "…", true end
+  return text, false
+end
+
+local function detailTooltip(value)
+  local full = detailClipboardValue(value)
+  if #full > 80 then
+    return full:sub(1, 240) .. (#full > 240 and "…" or "") .. "\nDouble-click to copy"
+  end
+  return "Double-click to copy"
 end
 
 local function copyDetailValueOnDoubleClick(label, value)
@@ -1015,19 +1248,22 @@ local function copyDetailValueOnDoubleClick(label, value)
 end
 
 local function detailRow(label, value)
+  local shown = detailValue(value)
   return ui.row({ align = "start", gap = 10, paddingV = 4 }, {
     ui.label({ text = label, width = 125, fontSize = 11, color = "on_surface_variant", maxLines = 1 }),
     ui.row({
       key = "ha-detail-value-" .. label,
       flexGrow = 1,
+      tooltip = detailTooltip(value),
       onClick = function() copyDetailValueOnDoubleClick(label, value) end,
     }, {
-      ui.label({ text = detailValue(value), flexGrow = 1, fontSize = 12, maxLines = 4 }),
+      ui.label({ text = shown, flexGrow = 1, fontSize = 12, maxLines = 4 }),
     }),
   })
 end
 
 local function attributeRow(label, value, index)
+  local shown = detailValue(value)
   return ui.row({
     align = "start",
     gap = 10,
@@ -1039,17 +1275,15 @@ local function attributeRow(label, value, index)
     ui.row({
       key = "ha-attribute-value-" .. label,
       flexGrow = 1,
+      tooltip = detailTooltip(value),
       onClick = function() copyDetailValueOnDoubleClick(label, value) end,
     }, {
-      ui.label({ text = detailValue(value), flexGrow = 1, fontSize = 12, maxLines = 4 }),
+      ui.label({ text = shown, flexGrow = 1, fontSize = 12, maxLines = 4 }),
     }),
   })
 end
 
 local function cameraPreview(entity)
-  -- Let the card stretch this content to its available inner width. A fixed
-  -- width overflows on narrower panel layouts (notably gk4); the fixed height
-  -- preserves the camera's 16:9 presentation while `contain` fits the image.
   local previewHeight = 200
   local openStream = function()
     sendCommand({ action = "open_camera_stream", entity_id = entity.entity_id })
@@ -1061,6 +1295,7 @@ local function cameraPreview(entity)
       height = previewHeight,
       radius = 8,
       fit = "contain",
+      tooltip = "Click to open live camera stream",
       onClick = openStream,
     })
   else
@@ -1071,6 +1306,7 @@ local function cameraPreview(entity)
       align = "center",
       justify = "center",
       gap = 8,
+      tooltip = "Click to open live camera stream",
       onClick = openStream,
     }, {
       ui.glyph({ name = "camera-off", size = 32, color = "on_surface_variant" }),
@@ -1080,12 +1316,17 @@ local function cameraPreview(entity)
   return ui.column({ gap = 2 }, {
     preview,
     ui.row({ height = 36, justify = "end", align = "center" }, {
-      ui.button({ text = "Open stream", glyph = "external-link", glyphSize = 16, height = 32, variant = "ghost", tooltip = "Open camera stream in mpv/VLC", onClick = openStream }),
+      ui.button({ text = "Open stream", glyph = "external-link", glyphSize = 16, height = 32, variant = "ghost", tooltip = "Open camera stream in VLC/mpv", onClick = openStream }),
     }),
   })
 end
 
+-- Convert HA's UTC / offset ISO-8601 timestamps into local time via noctalia.formatTime.
 local function logbookTime(value)
+  local epoch = shared.parseIsoTimestamp(value)
+  if epoch ~= nil then
+    return noctalia.formatTime("%Y-%m-%d", epoch), noctalia.formatTime("%H:%M", epoch)
+  end
   local text = tostring(value or "")
   local date, time = text:match("^(%d%d%d%d%-%d%d%-%d%d)T(%d%d:%d%d)")
   return date, time or text:sub(1, 16)
@@ -1093,9 +1334,9 @@ end
 
 local function logbookDayLabel(date)
   if not date then return "Activity" end
-  local today = os.date("%Y-%m-%d")
+  local today = noctalia.formatTime("%Y-%m-%d")
   if date == today then return "Today" end
-  local yesterday = os.date("%Y-%m-%d", os.time() - 24 * 60 * 60)
+  local yesterday = noctalia.formatTime("%Y-%m-%d", os.time() - 24 * 60 * 60)
   if date == yesterday then return "Yesterday" end
   return date
 end
@@ -1182,19 +1423,23 @@ local function activityCard(entity)
   })
 end
 
-local function handleGraphPointerMove(normX, normY)
+-- Only re-render when the hovered bucket index actually changes.
+local function handleGraphPointerMove(normX, _normY)
   local x = tonumber(normX)
   if not x or not history or not history.rawValues or #history.rawValues == 0 then
     return
   end
   local count = #history.rawValues
   local idx = math.max(1, math.min(count, math.floor(x * (count - 1) + 0.5) + 1))
+  if historyHover and historyHover.idx == idx then return end
   local val = history.rawValues[idx]
   local startTime = history.start_time or (os.time() - 24 * 3600)
   local endTime = history.end_time or os.time()
-  local ts = startTime + x * (endTime - startTime)
-  local timeStr = os.date("%H:%M", math.floor(ts))
+  local bucketFraction = count > 1 and ((idx - 1) / (count - 1)) or 0
+  local ts = startTime + bucketFraction * (endTime - startTime)
+  local timeStr = noctalia.formatTime("%H:%M", math.floor(ts))
   historyHover = {
+    idx = idx,
     value = val,
     time = timeStr,
     x = x,
@@ -1207,14 +1452,6 @@ local function handleGraphPointerLeave()
     historyHover = nil
     requestRender()
   end
-end
-
-function onGraphPointerMove(x, y)
-  handleGraphPointerMove(x, y)
-end
-
-function onGraphPointerLeave()
-  handleGraphPointerLeave()
 end
 
 local function formatHistoryValue(val, unit)
@@ -1388,9 +1625,6 @@ local function detailsView()
   local attributes = details.attributes or {}
   local keys = {}
   for key in pairs(attributes) do
-    -- entity_picture contains HA's short-lived camera proxy token. It is used
-    -- by the service to download the preview, but should not be exposed in
-    -- the details panel's attribute dump.
     if tostring(key) ~= "entity_picture" then keys[#keys + 1] = tostring(key) end
   end
   table.sort(keys)
@@ -1415,9 +1649,6 @@ local function detailsView()
     elseif #relatedRows == 0 then
       relatedCard[#relatedCard + 1] = ui.label({ text = "Loading related entities…", color = "on_surface_variant", fontSize = 11 })
     else
-      -- Rows arrive grouped (same device first, then what references the
-      -- entity). Each group is capped on its own so a device with many
-      -- entities cannot push the automations out of view.
       local groupCounts = {}
       for _, row in ipairs(relatedRows) do groupCounts[row.group] = (groupCounts[row.group] or 0) + 1 end
       local shownGroup, shownInGroup = nil, 0
@@ -1438,6 +1669,7 @@ local function detailsView()
           local clickable = {}
           for key, value in pairs(CARD_STYLE) do clickable[key] = value end
           clickable.key = "ha-related-" .. row.entity_id
+          clickable.tooltip = (row.name or row.entity_id) .. "\n" .. row.entity_id
           local relatedEntityId = row.entity_id
           clickable.onClick = function() openDetails(relatedEntityId, "push") end
           relatedCard[#relatedCard + 1] = ui.row(clickable, {
@@ -1473,7 +1705,7 @@ local function saveRenameSection()
   requestRender()
 end
 
-local function renameRow(entity, domain)
+local function renameRow(entity)
   return ui.row({ align = "center", gap = 8 }, {
     entityIcon(entity, 20),
     ui.input({
@@ -1482,6 +1714,7 @@ local function renameRow(entity, domain)
       flexGrow = 1,
       fontSize = 13,
       focus = true,
+      selectAll = true,
       submitOnEnter = true,
       onChange = function(value) editingLabelDraft = value or "" end,
       onSubmit = function(value)
@@ -1494,18 +1727,26 @@ local function renameRow(entity, domain)
   })
 end
 
+local function entityCardKey(entityId)
+  return "ha-entity-card-" .. entityId .. ":" .. (editMode and "edit" or "view")
+end
+
 local function entityRow(entity, isOther, isSelected)
   local domain = shared.domainOf(entity.entity_id)
   if not isOther and editingEntityId == entity.entity_id then
-    return ui.column(CARD_STYLE, { renameRow(entity, domain) })
+    return ui.column(CARD_STYLE, { renameRow(entity) })
   end
 
   local on = shared.isOn(entity.state)
+  local statusLine = shared.statusText(entity)
+  local rowTooltip = (entity.name or entity.entity_id) .. "\n" .. entity.entity_id .. "\n" .. statusLine
+  local openContextMenu = function() openEntityContextMenu(entity, isOther) end
+
   local header = {
     entityIcon(entity, 20),
-    ui.column({ gap = 0, flexGrow = 1 }, {
+    ui.column({ gap = 0, flexGrow = 1, tooltip = rowTooltip }, {
       ui.label({ text = entity.name or entity.entity_id, fontSize = 13, fontWeight = "semibold", maxLines = 1 }),
-      ui.label({ text = shared.statusText(entity), fontSize = 11, color = "on_surface_variant", maxLines = 1 }),
+      ui.label({ text = statusLine, fontSize = 11, color = "on_surface_variant", maxLines = 1 }),
     }),
   }
   if editMode and not isOther then
@@ -1560,39 +1801,49 @@ local function entityRow(entity, isOther, isSelected)
       onClick = function() sendCommand({ action = "remove", entity_id = entity.entity_id }) end,
     })
   elseif not isOther and entity.panel_controls ~= nil then
-    local custom = customPanelControls(entity)
+    local custom = customPanelControls(entity, openContextMenu)
     if custom then header[#header + 1] = custom end
   elseif not isOther and domain == "cover" then
-    header[#header + 1] = coverButtons(entity)
+    header[#header + 1] = coverButtons(entity, openContextMenu)
   elseif not isOther and domain == "media_player" then
-    header[#header + 1] = mediaButtons(entity)
+    header[#header + 1] = mediaButtons(entity, openContextMenu)
   elseif not isOther and domain == "lock" then
-    header[#header + 1] = lockButtons(entity, false)
+    header[#header + 1] = lockButtons(entity, false, openContextMenu)
   elseif not isOther and shared.isToggleable(domain) then
-    if not editMode and domain == "light" and lightHasColor(entity) then
+    if domain == "light" and lightHasColor(entity) then
       header[#header + 1] = ui.button({
         glyph = "palette",
         variant = "ghost",
         controlSize = "sm",
         tooltip = "Set light color",
         onClick = function() openLightColor(entity) end,
+        onRightClick = openContextMenu,
       })
     end
     if domain == "fan" then
-      local oscillationButton = fanOscillationButton(entity)
+      local oscillationButton = fanOscillationButton(entity, openContextMenu)
       if oscillationButton then header[#header + 1] = oscillationButton end
     end
     header[#header + 1] = entityToggle(entity)
   end
 
+  -- Compact right-click target for native panel.openContextMenu on every row
+  -- outside edit mode; left-clicking opens details.
+  if not editMode then
+    header[#header + 1] = ui.button({
+      glyph = "dots-vertical",
+      variant = "ghost",
+      width = 24,
+      height = 24,
+      glyphSize = 14,
+      tooltip = "Details (right-click for menu)",
+      onClick = function() openDetails(entity.entity_id) end,
+      onRightClick = openContextMenu,
+    })
+  end
+
   local rows = { ui.row({ align = "center", gap = 8 }, header) }
-  -- Hidden in edit mode along with the toggle/cover controls above -- edit
-  -- mode is for layout/name changes, not a place to also nudge a light's
-  -- brightness by accident.
   if not editMode and not isOther then
-    -- Only while on: an off light/fan carries no brightness/percentage
-    -- attribute to seed the slider from (Home Assistant clears both when the
-    -- entity turns off), and a slider with nothing to show is worse than none.
     if domain == "light" then
       if on and entity.brightness ~= nil then
         local shownBrightness = sliderPreviews[entity.entity_id] or brightnessPercent(entity)
@@ -1621,13 +1872,13 @@ local function entityRow(entity, isOther, isSelected)
   end
   local cardStyle = {}
   for key, value in pairs(CARD_STYLE) do cardStyle[key] = value end
-  cardStyle.key = "ha-entity-card-" .. entity.entity_id .. ":" .. (editMode and "edit" or "view") .. (isSelected and ":selected" or "")
+  cardStyle.key = entityCardKey(entity.entity_id)
   if isSelected then
     cardStyle.border = "primary"
     cardStyle.borderWidth = 1
     cardStyle.fill = "surface_container/0.85"
   else
-    cardStyle.border = "outline/0"
+    cardStyle.border = "outline_variant/0"
     cardStyle.borderWidth = 0
   end
   if not editMode then cardStyle.onClick = function() openDetails(entity.entity_id) end end
@@ -1635,10 +1886,6 @@ local function entityRow(entity, isOther, isSelected)
 end
 
 local function otherEntityRow(row, isSelected)
-  -- Cached rows contain only the stable identity and friendly name. Live
-  -- search rows additionally carry the current state, so the result list can
-  -- show the same state text as configured entities without waiting for the
-  -- details page request.
   local live = liveSearchEntities[row.entity_id] or row
   return entityRow({
     entity_id = row.entity_id,
@@ -1675,10 +1922,6 @@ local function listView()
       fontSize = 12,
     })
   else
-    -- entities (live status) drives the rows; configuredEntities alone (id
-    -- only, no fetched state yet) is the fallback right after adding one,
-    -- before the next refresh has come back. The service marks conditionally
-    -- hidden entities so they do not reappear through that fallback.
     local byId, shown = {}, {}
     for _, entity in ipairs(entities) do byId[entity.entity_id] = entity end
 
@@ -1686,12 +1929,12 @@ local function listView()
       return byId[id] or { entity_id = id, state = nil, name = id }
     end
 
-    local function matches(entity, sectionName)
+    local function matches(entity, secName)
       if not searchActive then return true end
       return shared.matchScore(
         entity._eid_lower or entity.entity_id,
         entity._name_lower or entity.name,
-        sectionName,
+        secName,
         entity.display_state or entity.state or shared.statusText(entity),
         pq
       ) ~= nil
@@ -1733,12 +1976,14 @@ local function listView()
       end
       if #matchingEntities == 0 and not editMode then return end
 
+      local headerKey = "ha-section-header-" .. tostring(index) .. ":" .. (editMode and "edit" or "view") .. ":" .. (editingSectionIndex == index and "rename" or "normal")
       local sectionItemIndex = #currentVisible + 1
       local isSectionSelected = not editMode and selectedItemIndex == sectionItemIndex
       currentVisible[sectionItemIndex] = {
         type = "section",
         index = index,
         key = key,
+        scrollKey = headerKey,
         name = section.name,
         section = section,
       }
@@ -1753,6 +1998,7 @@ local function listView()
           currentVisible[itemIndex] = {
             type = "entity",
             entityId = id,
+            scrollKey = entityCardKey(id),
             sectionKey = key,
             sectionIndex = index,
           }
@@ -1764,7 +2010,6 @@ local function listView()
       end
       if editMode then sectionRows[#sectionRows + 1] = entityDropZone(index) end
       local sectionHeader
-      local headerKey = "ha-section-header-" .. tostring(index) .. ":" .. (editMode and "edit" or "view") .. ":" .. (editingSectionIndex == index and "rename" or "normal")
       if editingSectionIndex == index then
         sectionHeader = ui.row({ key = headerKey, align = "center", gap = 4 }, {
           ui.input({
@@ -1773,6 +2018,7 @@ local function listView()
             flexGrow = 1,
             fontSize = 13,
             focus = true,
+            selectAll = true,
             submitOnEnter = true,
             onChange = function(value) editingSectionDraft = value or "" end,
             onSubmit = function(value)
@@ -1855,7 +2101,7 @@ local function listView()
           })
         end
         local headerStyle = {
-          key = headerKey .. (isSectionSelected and ":selected" or ""),
+          key = headerKey,
           align = "center",
           gap = 2,
           radius = 8,
@@ -1867,8 +2113,9 @@ local function listView()
           headerStyle.borderWidth = 1
           headerStyle.fill = "surface_container/0.85"
         else
-          headerStyle.border = "outline/0"
+          headerStyle.border = "outline_variant/0"
           headerStyle.borderWidth = 0
+          headerStyle.fill = "#00000000"
         end
         sectionHeader = ui.row(headerStyle, sectionHeaderChildren)
       end
@@ -1876,7 +2123,6 @@ local function listView()
       if not collapsed then
         children[#children + 1] = ui.column({ gap = 8 }, sectionRows)
       elseif editMode then
-        -- Keep a visible target for moving an entity into a collapsed section.
         children[#children + 1] = entityDropZone(index)
       end
       content[#content + 1] = ui.column({ key = "ha-section-" .. tostring(index) .. ":" .. (editMode and "edit" or "view"), gap = 4 }, children)
@@ -1894,7 +2140,7 @@ local function listView()
       if editMode then content[#content + 1] = entityDropZone(0, id) end
       local itemIndex = #currentVisible + 1
       local isSelected = not editMode and selectedItemIndex == itemIndex
-      currentVisible[itemIndex] = { type = "entity", entityId = id }
+      currentVisible[itemIndex] = { type = "entity", entityId = id, scrollKey = entityCardKey(id) }
       content[#content + 1] = entityRow(rowFor(id), false, isSelected)
     end
     if editMode then content[#content + 1] = entityDropZone(0) end
@@ -1909,17 +2155,16 @@ local function listView()
     if searchActive and not editMode then
       local configured = configuredSet()
       if liveSearchResults ~= nil then
+        -- Score ALL candidates before sorting and slicing to OTHER_RESULT_LIMIT.
         local scoredRows = {}
         for _, row in ipairs(liveSearchResults) do
           if not configured[row.entity_id] then
             otherMatchCount += 1
-            if #scoredRows < OTHER_RESULT_LIMIT then
-              scoredRows[#scoredRows + 1] = {
-                row = row,
-                rank = shared.actionabilityRank(row.entity_id),
-                score = shared.matchScore(row.entity_id, row.name, nil, row.state, pq) or 0,
-              }
-            end
+            scoredRows[#scoredRows + 1] = {
+              row = row,
+              rank = shared.actionabilityRank(row.entity_id),
+              score = shared.matchScore(row.entity_id, row.name, nil, row.state, pq) or 0,
+            }
           end
         end
         table.sort(scoredRows, function(a, b)
@@ -1936,19 +2181,19 @@ local function listView()
         for _, row in ipairs(otherRows) do
           local itemIndex = #currentVisible + 1
           local isSelected = not editMode and selectedItemIndex == itemIndex
-          currentVisible[itemIndex] = { type = "entity", entityId = row.entity_id }
+          currentVisible[itemIndex] = { type = "entity", entityId = row.entity_id, scrollKey = entityCardKey(row.entity_id) }
           content[#content + 1] = otherEntityRow(row, isSelected)
         end
         if otherMatchCount > #otherRows then
           content[#content + 1] = ui.label({ text = "Showing the first " .. tostring(#otherRows) .. " of " .. tostring(otherMatchCount) .. " matches.", color = "on_surface_variant", fontSize = 11 })
         end
-      elseif entitySearchLoading or entityCacheLoading then
+      elseif entitySearchLoading or pendingSearchQuery ~= nil then
         content[#content + 1] = ui.label({ text = "Searching other entities…", color = "on_surface_variant", fontSize = 12 })
-      elseif (entitySearchError ~= "" or entityCacheError ~= "") and localMatchCount == 0 then
-        content[#content + 1] = ui.label({ text = "Other entities unavailable: " .. (entitySearchError ~= "" and entitySearchError or entityCacheError), color = "error", fontSize = 11 })
+      elseif entitySearchError ~= "" and localMatchCount == 0 then
+        content[#content + 1] = ui.label({ text = "Other entities unavailable: " .. entitySearchError, color = "error", fontSize = 11 })
       end
     end
-    if searchActive and localMatchCount == 0 and #otherRows == 0 and not entitySearchLoading and not entityCacheLoading and entitySearchError == "" and entityCacheError == "" then
+    if searchActive and localMatchCount == 0 and #otherRows == 0 and not entitySearchLoading and pendingSearchQuery == nil and entitySearchError == "" then
       content[#content + 1] = ui.label({ text = "No matching entities.", color = "on_surface_variant", fontSize = 12 })
     end
   end
@@ -1956,7 +2201,12 @@ local function listView()
   if selectedItemIndex ~= nil and selectedItemIndex > #visibleItems then
     selectedItemIndex = #visibleItems > 0 and #visibleItems or nil
   end
-  local entityList = ui.scroll({ flexGrow = 1, gap = 8 }, content)
+  local selectedItem = (not editMode and selectedItemIndex ~= nil) and visibleItems[selectedItemIndex] or nil
+  local entityList = ui.scroll({
+    flexGrow = 1,
+    gap = 8,
+    revealKey = selectedItem and selectedItem.scrollKey or nil,
+  }, content)
   if showSearch and searchAtBottom then
     return ui.column({ flexGrow = 1, gap = 8 }, { entityList, entitySearch() })
   end
@@ -1996,9 +2246,6 @@ local function domainSelect()
   })
 end
 
--- Home Assistant's own area registry (see service.luau's listAreas()) rather
--- than a fixed list like the domain chips -- fetched once when the Area tab
--- is first opened, since unlike domains, areas are per-instance.
 local function areaSelect()
   local options = { { id = "all", label = #areas == 0 and "Loading…" or "All" } }
   for _, area in ipairs(areas) do
@@ -2021,7 +2268,7 @@ local function browseRow(row)
   local configured = configuredSet()
   local already = configured[row.entity_id] == true
   return ui.row({ align = "center", gap = 8, paddingV = 4 }, {
-    ui.column({ gap = 0, flexGrow = 1 }, {
+    ui.column({ gap = 0, flexGrow = 1, tooltip = row.name .. "\n" .. row.entity_id }, {
       ui.label({ text = row.name, fontSize = 13, maxLines = 1 }),
       ui.label({ text = row.entity_id, fontSize = 10, color = "on_surface_variant", maxLines = 1 }),
     }),
@@ -2068,9 +2315,6 @@ local function browseView()
   if browseLoading then
     results[#results + 1] = ui.label({ text = "Loading…", color = "on_surface_variant", fontSize = 12 })
   elseif browseMore then
-    -- Only ever fetches shared.config("browser_page_size") more entities per
-    -- click -- this button, not a bigger single request, is what keeps
-    -- browsing an instance with thousands of entities workable.
     results[#results + 1] = ui.button({
       text = "Load more",
       variant = "ghost",
@@ -2085,10 +2329,6 @@ end
 
 -- ── Header + root ────────────────────────────────────────────────────────────
 
--- Small filled dot + word, the same "is it working" read a colored status
--- LED gives at a glance. A plain ui.box circle rather than a guessed glyph
--- name: dot/circle glyphs aren't used (and so not verified) anywhere else in
--- this repo, and a box with a radius needs no such guess.
 local function connectionStatus()
   if errorMessage ~= "" then return { color = "error", text = "Error" } end
   if lastRefreshedAt ~= nil then return { color = "primary", text = "Connected" } end
@@ -2097,10 +2337,6 @@ end
 
 local function header()
   if view == "list" then
-    -- The real Home Assistant mark (assets/home-assistant-icon.png, from
-    -- the project's own home-assistant/brands repo) rather than a generic
-    -- glyph -- it already carries its own color/shape, so it renders bare
-    -- rather than in ha-ai-usage's boxed-glyph style.
     local status = connectionStatus()
     local left = ui.row({ align = "center", gap = 8 }, {
       ui.image({ path = "assets/home-assistant-icon.png", width = 32, height = 32, fit = "contain" }),
@@ -2121,8 +2357,6 @@ local function header()
         }),
       }),
     })
-    -- No close button: dismiss_on_outside_click (plugin.toml) already closes
-    -- the panel, and this repo's other panels don't duplicate that with an X.
     local right = {}
     if editMode or not editButtonHidden() then
       right[#right + 1] = ui.button({
@@ -2176,8 +2410,6 @@ local function header()
   return ui.row({ align = "center", gap = 8 }, children)
 end
 
--- Add controls stay in the footer while editing; the Edit/Done action lives in
--- the panel header alongside settings.
 local function footer()
   local children = {}
   if addingSection then
@@ -2211,6 +2443,7 @@ end
 
 render = function()
   if not panelOpen then return end
+  renderPending = false
   local children = { header() }
   if errorMessage ~= "" and view == "list" then
     children[#children + 1] = ui.row({ fill = "error/0.08", radius = 8, paddingH = 9, paddingV = 6, align = "center", gap = 6 }, {
@@ -2227,91 +2460,19 @@ render = function()
   end
   children[#children + 1] = view == "list" and listView() or (view == "browse" and browseView() or detailsView())
   if view == "list" and editMode then children[#children + 1] = footer() end
-  panel.setNeedsFrameTick(panelAnimationActive())
+  syncPanelTicks()
   panel.render(ui.column({ flexGrow = 1, padding = 12, gap = 8 }, children))
 end
 
 -- ── State watches ────────────────────────────────────────────────────────────
 
-noctalia.state.watch("ha.configured", function(value)
-  configuredEntities = type(value) == "table" and value or {}
+noctalia.state.watch("ha.layout", function(value)
+  applyLayout(value)
   requestRender()
 end)
 
-noctalia.state.watch("ha.sections", function(value)
-  sections = type(value) == "table" and value or {}
-  collapsedSections = {}
-  requestRender()
-end)
-
-noctalia.state.watch("ha.entity_remotes", function(value)
-  entityRemotes = type(value) == "table" and value or {}
-  requestRender()
-end)
-
-noctalia.state.watch("ha.panel_controls", function(value)
-  panelControls = type(value) == "table" and value or {}
-  requestRender()
-end)
-
-noctalia.state.watch("ha.domain_controls", function(value)
-  domainControls = type(value) == "table" and value or {}
-  requestRender()
-end)
-
-noctalia.state.watch("ha.favorite_positions", function(value)
-  favoritePositions = type(value) == "table" and value or {}
-  requestRender()
-end)
-
-noctalia.state.watch("ha.entity_cache", function(value)
-  local rows = type(value) == "table" and value or {}
-  entityCache = {}
-  entityCacheIds = {}
-  rememberCachedRows(rows, entityCache, entityCacheIds)
-  requestRender()
-end)
-
-noctalia.state.watch("ha.entity_cache_scan", function(value)
-  if type(value) ~= "table" or value.reset ~= true then return end
-  entityCacheScanGeneration = tonumber(value.generation)
-  entityCacheScanRows = {}
-  entityCacheScanIds = {}
-end)
-
-noctalia.state.watch("ha.entity_cache_page", function(value)
-  if type(value) ~= "table" then return end
-  local generation = tonumber(value.generation)
-  if value.source == "scan" then
-    if entityCacheScanGeneration ~= generation then
-      entityCacheScanGeneration = generation
-      entityCacheScanRows = {}
-      entityCacheScanIds = {}
-    end
-    rememberCachedRows(value.rows, entityCacheScanRows, entityCacheScanIds)
-    if value.complete == true then
-      entityCache = entityCacheScanRows
-      entityCacheIds = entityCacheScanIds
-      entityCacheScanGeneration = nil
-      entityCacheScanRows = {}
-      entityCacheScanIds = {}
-    end
-  else
-    rememberCachedRows(value.rows, entityCache, entityCacheIds)
-    if entityCacheScanGeneration ~= nil then
-      rememberCachedRows(value.rows, entityCacheScanRows, entityCacheScanIds)
-    end
-  end
-  requestRender()
-end)
-
-noctalia.state.watch("ha.entity_cache_loading", function(value)
-  entityCacheLoading = value == true
-  requestRender()
-end)
-
-noctalia.state.watch("ha.entity_cache_error", function(value)
-  entityCacheError = type(value) == "string" and value or ""
+noctalia.state.watch("ha.status", function(value)
+  applyStatus(value)
   requestRender()
 end)
 
@@ -2326,10 +2487,6 @@ noctalia.state.watch("ha.entity_search_result", function(value)
     end
   end
   liveSearchResults = results
-  rememberCachedRows(value.rows, entityCache, entityCacheIds)
-  if entityCacheScanGeneration ~= nil then
-    rememberCachedRows(value.rows, entityCacheScanRows, entityCacheScanIds)
-  end
   requestRender()
 end)
 
@@ -2343,34 +2500,10 @@ noctalia.state.watch("ha.entity_search_error", function(value)
   requestRender()
 end)
 
-noctalia.state.watch("ha.entities", function(value)
-  entities = type(value) == "table" and value or {}
-  requestRender()
-end)
-
-noctalia.state.watch("ha.hidden", function(value)
-  hidden = type(value) == "table" and value or {}
-  requestRender()
-end)
-
-noctalia.state.watch("ha.section_visibility", function(value)
-  sectionVisibility = type(value) == "table" and value or {}
-  requestRender()
-end)
-
-noctalia.state.watch("ha.error", function(value)
-  errorMessage = type(value) == "string" and value or ""
-  requestRender()
-end)
-
-noctalia.state.watch("ha.refreshed_at", function(value)
-  lastRefreshedAt = value
-  requestRender()
-end)
-
 noctalia.state.watch("ha.details", function(value)
   details = type(value) == "table" and value or {}
   detailsLoading = false
+  reconcilePendingFromDetails(details)
   requestRender()
 end)
 
@@ -2417,17 +2550,12 @@ end)
 
 noctalia.state.watch("ha.browse_error", function(value)
   browseErrorMessage = type(value) == "string" and value or ""
-  -- A failed browse request never produces a ha.browse_result, so this
-  -- is the only place that can clear the loading flag it set.
   if browseErrorMessage ~= "" then browseLoading = false end
   requestRender()
 end)
 
 noctalia.state.watch("ha.browse_result", function(result)
   if type(result) ~= "table" then return end
-  -- Drop responses for a domain/area we've since navigated away from -- e.g.
-  -- two quick chip clicks in a row -- rather than splicing a stale page into
-  -- the list the user is now looking at.
   if result.domain ~= domainFilter or result.area ~= areaFilter then return end
   browseLoading = false
   for _, row in ipairs(result.rows or {}) do
@@ -2456,6 +2584,10 @@ end
 
 function onOpen()
   panelOpen = true
+  pendingActions = {}
+  colorPreviews = {}
+  pendingSearchQuery = nil
+  searchDebounceMs = 0
   local restoredDetailsEntityId
   if preservePanelState() and view == "details" and type(detailsEntityId) == "string" and detailsEntityId ~= "" then
     restoredDetailsEntityId = detailsEntityId
@@ -2485,8 +2617,7 @@ function onOpen()
     listSearchText = ""
     collapsedSections = {}
     liveSearchEntities = {}
-    -- Invalidate any outstanding live query and make the input key change so
-    -- Noctalia cannot retain the old widget text after the Lua value resets.
+    liveSearchResults = nil
     listSearchFocusRevision += 1
     sendCommand({ action = "search", query = "" })
   end
@@ -2496,8 +2627,6 @@ function onOpen()
   addingSection = false
   addingSectionDraft = ""
   if restoredDetailsEntityId then
-    -- Closing the panel tells the service to stop polling details. Recreate
-    -- the loading state and request the entity again when restoring the view.
     detailsEntityId = restoredDetailsEntityId
     details = {}
     detailsLoading = true
@@ -2514,13 +2643,15 @@ function onOpen()
   else
     detailsEntityId = nil
   end
-  animationFrame = 0
+  animationAngle = 0
   animationElapsedMs = 0
+  busyFrame = 1
+  busyElapsedMs = 0
   sendCommand({ action = "refresh" })
   if restoredDetailsEntityId then
     sendCommand({ action = "details", entity_id = restoredDetailsEntityId })
   end
-  requestRender()
+  render()
 end
 
 function onClose()
@@ -2529,25 +2660,84 @@ function onClose()
   focusListSearch = false
   focusBrowseSearch = false
   selectedItemIndex = nil
+  pendingSearchQuery = nil
+  searchDebounceMs = 0
+  pendingActions = {}
+  colorPreviews = {}
   panel.setNeedsFrameTick(false)
+  panel.setWantsSecondTicks(false)
   sendCommand({ action = "details_close" })
 end
 
-function onFrameTick(deltaMs)
-  if renderPending then
-    renderPending = false
-    render()
-    if not panelAnimationActive() then return end
+local function expirePendingActions()
+  if next(pendingActions) == nil then return false end
+  local now = noctalia.nowMs()
+  local expired = false
+  for entityId, entry in pairs(pendingActions) do
+    if now - entry.since >= PENDING_TIMEOUT_MS then
+      pendingActions[entityId] = nil
+      expired = true
+    end
   end
-  if not panelAnimationActive() then
+  return expired
+end
+
+function update()
+  if not panelOpen then return end
+  if expirePendingActions() then
+    render()
+  else
+    syncPanelTicks()
+  end
+end
+
+function onFrameTick(deltaMs)
+  if not panelOpen then
     panel.setNeedsFrameTick(false)
     return
   end
-  animationElapsedMs += tonumber(deltaMs) or ANIMATION_FRAME_INTERVAL_MS
-  if animationElapsedMs < ANIMATION_FRAME_INTERVAL_MS then return end
-  animationElapsedMs = animationElapsedMs % ANIMATION_FRAME_INTERVAL_MS
-  animationFrame = (animationFrame + 1) % ANIMATION_FRAME_COUNT
-  requestRender()
+  local dt = tonumber(deltaMs) or 16
+  local shouldRender = renderPending
+
+  if pendingSearchQuery ~= nil then
+    searchDebounceMs -= dt
+    if searchDebounceMs <= 0 then
+      local q = pendingSearchQuery
+      pendingSearchQuery = nil
+      searchDebounceMs = 0
+      sendCommand({ action = "search", query = q })
+      shouldRender = true
+    end
+  end
+
+  if expirePendingActions() then
+    shouldRender = true
+  end
+
+  if hasPendingActions() and animationsEnabled() then
+    busyElapsedMs += dt
+    if busyElapsedMs >= BUSY_INTERVAL_MS then
+      busyElapsedMs = busyElapsedMs % BUSY_INTERVAL_MS
+      busyFrame = busyFrame % #BUSY_GLYPHS + 1
+      shouldRender = true
+    end
+  end
+
+  if panelAnimationActive() then
+    animationElapsedMs += dt
+    if animationElapsedMs >= ANIMATION_STEP_MS then
+      local steps = math.floor(animationElapsedMs / ANIMATION_STEP_MS)
+      animationElapsedMs = animationElapsedMs % ANIMATION_STEP_MS
+      animationAngle = (animationAngle + steps * ANIMATION_STEP_DEG) % 360
+      shouldRender = true
+    end
+  end
+
+  if shouldRender then
+    render()
+  else
+    syncPanelTicks()
+  end
 end
 
 function onOpenDashboard()
@@ -2594,6 +2784,7 @@ end
 function onBackToList()
   if view == "details" then sendCommand({ action = "details_close" }) end
   detailsHistory = {}
+  colorPreviews = {}
   local previousEntityId = detailsEntityId
   view = "list"
   detailsLoading = false
@@ -2639,11 +2830,15 @@ function onEntitySearchChange(value)
   liveSearchEntities = {}
   liveSearchResults = nil
   selectedItemIndex = nil
-  -- The focus request is only for the initial panel open. Once the user has
-  -- started typing, subsequent renders must not steal focus from other
-  -- controls in the panel.
   focusListSearch = rekey
-  sendCommand({ action = "search", query = listSearchText })
+  if shared.trim(listSearchText) == "" then
+    pendingSearchQuery = nil
+    searchDebounceMs = 0
+    sendCommand({ action = "search", query = "" })
+  else
+    pendingSearchQuery = listSearchText
+    searchDebounceMs = SEARCH_DEBOUNCE_MS
+  end
   requestRender()
 end
 
@@ -2662,11 +2857,24 @@ function onEntitySearchDomainClick()
   focusListSearch = true
   liveSearchEntities = {}
   liveSearchResults = nil
-  sendCommand({ action = "search", query = listSearchText })
+  if shared.trim(listSearchText) == "" then
+    pendingSearchQuery = nil
+    searchDebounceMs = 0
+    sendCommand({ action = "search", query = "" })
+  else
+    pendingSearchQuery = listSearchText
+    searchDebounceMs = SEARCH_DEBOUNCE_MS
+  end
   requestRender()
 end
 
-function onEntitySearchSubmit(value)
+function onEntitySearchSubmit(_value)
+  if pendingSearchQuery ~= nil then
+    local q = pendingSearchQuery
+    pendingSearchQuery = nil
+    searchDebounceMs = 0
+    sendCommand({ action = "search", query = q })
+  end
   handleSelectOrOpen()
 end
 

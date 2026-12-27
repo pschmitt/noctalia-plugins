@@ -1,7 +1,7 @@
 id = "pschmitt/mickey"
 name = "Mickey"
 version = "1.0.0"
-plugin_api = 42
+plugin_api = 63
 author = "pschmitt"
 license = "GPL-3.0-only"
 description = "Bring this computer's mouse and keyboard back from the lock screen."

@@ -4,6 +4,8 @@ local colors = require("./lib/colors.luau")
 
 local SNAPSHOT = "fan.snapshot"
 local COMMAND = "fan.command"
+local OPTIMISTIC_TIMEOUT_MS = 5000
+local FRAME_STEP_MS = 40
 
 local snap = noctalia.state.get(SNAPSHOT) or {
   backend = "none",
@@ -23,8 +25,20 @@ local render
 
 local sliderPreview = nil
 local fanSliderPreviews = {}
-local optimisticTarget = nil
-local fanOptimisticTargets = {}
+local optimisticTarget = nil -- { value, since }
+local fanOptimisticTargets = {} -- [index] = { value, since }
+
+local panelIsOpen = false
+local fanAngle = 0
+local animElapsedMs = 0
+
+local function animationsEnabled()
+  return noctalia.getConfig("animations_enabled") ~= false
+end
+
+local function fanSpinning()
+  return panelIsOpen and animationsEnabled() and snap.available == true and (snap.rpm or 0) > 0
+end
 
 local function loadColor(value, cpuCount)
   if cpuCount > 0 and value > cpuCount then
@@ -32,30 +46,42 @@ local function loadColor(value, cpuCount)
     if type(custom) == "string" and custom ~= "" then
       return custom
     end
-    return "on_error"
+    return "error"
   end
   return "on_surface_variant"
 end
 
--- Panel state updates keep arriving from the service while the popup is
--- closed; building a whole UI tree for a panel nobody can see is wasted work,
--- so render() only runs between onOpen and onClose.
-local panelIsOpen = false
-
 local function dispatch(payload)
   reqId += 1
-  payload.requestId = tostring(os.time()) .. "-" .. tostring(reqId)
+  payload.requestId = tostring(noctalia.nowMs()) .. "-" .. tostring(reqId)
   noctalia.state.set(COMMAND, payload)
 end
 
+local function expireOptimistic(now)
+  local changed = false
+  if optimisticTarget ~= nil and now - optimisticTarget.since >= OPTIMISTIC_TIMEOUT_MS then
+    optimisticTarget = nil
+    changed = true
+  end
+  for idx, entry in pairs(fanOptimisticTargets) do
+    if entry ~= nil and now - entry.since >= OPTIMISTIC_TIMEOUT_MS then
+      fanOptimisticTargets[idx] = nil
+      changed = true
+    end
+  end
+  return changed
+end
+
 local function shownPercent()
-  if sliderPreview then
+  if sliderPreview ~= nil then
     return sliderPreview
   end
-  if optimisticTarget and optimisticTarget ~= snap.percent then
-    return optimisticTarget
+  if optimisticTarget ~= nil then
+    if optimisticTarget.value ~= snap.percent and noctalia.nowMs() - optimisticTarget.since < OPTIMISTIC_TIMEOUT_MS then
+      return optimisticTarget.value
+    end
+    optimisticTarget = nil
   end
-  optimisticTarget = nil
   return snap.percent or 0
 end
 
@@ -68,11 +94,13 @@ local function shownFanPercent(index, fan)
     return fanSliderPreviews[index]
   end
   local current = fanPercent(fan)
-  local target = fanOptimisticTargets[index]
-  if target ~= nil and target ~= current then
-    return target
+  local entry = fanOptimisticTargets[index]
+  if entry ~= nil then
+    if entry.value ~= current and noctalia.nowMs() - entry.since < OPTIMISTIC_TIMEOUT_MS then
+      return entry.value
+    end
+    fanOptimisticTargets[index] = nil
   end
-  fanOptimisticTargets[index] = nil
   return current
 end
 
@@ -96,54 +124,63 @@ local function selectPowerProfile(profile)
   dispatch({ action = "set_power_profile", profile = profile })
 end
 
-local POWER_PROFILE_BUTTONS = {
-  { profile = "power-saver", glyph = "battery-2", label = "panel.power_saver" },
+local POWER_PROFILE_SPECS = {
+  { profile = "power-saver", glyph = "leaf", label = "panel.power_saver" },
   { profile = "balanced", glyph = "scale", label = "panel.balanced" },
   { profile = "performance", glyph = "rocket", label = "panel.performance" },
 }
 
-local function powerProfileButton(spec)
-  return ui.button({
-    glyph = spec.glyph,
-    variant = snap.powerProfile == spec.profile and "primary" or "ghost",
-    controlSize = "sm",
-    tooltip = noctalia.tr(spec.label),
-    onClick = function()
-      selectPowerProfile(spec.profile)
+local FAN_MODE_SPECS = {
+  { mode = "auto", glyph = "settings-automation", label = "panel.auto" },
+  { mode = "full", glyph = "car-fan", label = "panel.full" },
+  { mode = "manual", glyph = "adjustments", label = "panel.manual" },
+}
+
+local function powerProfileSegmented()
+  local selectedIndex = nil
+  local options = {}
+  for i, spec in ipairs(POWER_PROFILE_SPECS) do
+    if snap.powerProfile == spec.profile then
+      selectedIndex = i - 1
+    end
+    table.insert(options, {
+      value = spec.profile,
+      glyph = spec.glyph,
+      tooltip = noctalia.tr(spec.label),
+    })
+  end
+  return ui.segmented({
+    options = options,
+    selectedIndex = selectedIndex,
+    onChange = function(_idx, val)
+      if val and val ~= "" then
+        selectPowerProfile(val)
+      end
     end,
   })
 end
 
-local function modeButton(mode, glyph, label)
-  if mode == "full" then
-    return ui.row({
-      width = 32,
-      height = 32,
-      -- The declarative runtime retains an omitted fill from the previous
-      -- render, so clear the Full-blast background explicitly on mode changes.
-      fill = snap.mode == mode and colors.fullColor() or "#00000000",
-      radius = 8,
-      align = "center",
-      justify = "center",
-      onClick = function()
-        selectMode(mode)
-      end,
-    }, {
-      ui.glyph({
-        name = glyph,
-        size = 18,
-        color = snap.mode == mode and "on_error" or "on_surface",
-      }),
+local function fanModeSegmented()
+  local selectedIndex = nil
+  local options = {}
+  for i, spec in ipairs(FAN_MODE_SPECS) do
+    if snap.mode == spec.mode then
+      selectedIndex = i - 1
+    end
+    table.insert(options, {
+      value = spec.mode,
+      glyph = spec.glyph,
+      tooltip = noctalia.tr(spec.label),
     })
   end
-
-  return ui.button({
-    glyph = glyph,
-    variant = snap.mode == mode and "primary" or "ghost",
-    controlSize = "sm",
-    tooltip = label,
-    onClick = function()
-      selectMode(mode)
+  return ui.segmented({
+    options = options,
+    selectedIndex = selectedIndex,
+    enabled = snap.available == true,
+    onChange = function(_idx, val)
+      if val and val ~= "" then
+        selectMode(val)
+      end
     end,
   })
 end
@@ -152,13 +189,7 @@ local function fanRow(index, fan, multiFan, shown)
   local fanLabel = ui.label({ text = string.format("Fan %d", index), fontSize = 10, width = 42 })
 
   if snap.mode ~= "manual" then
-    if snap.mode == "auto" then
-      return ui.row({ gap = 6, align = "center", minWidth = 320 }, {
-        fanLabel,
-        ui.box({ flexGrow = 1 }),
-      })
-    end
-    return ui.row({ gap = 6, align = "center", minWidth = 320 }, {
+    return ui.row({ gap = 6, align = "center", minWidth = 300 }, {
       fanLabel,
       ui.label({
         text = noctalia.tr("panel.full"),
@@ -187,16 +218,16 @@ local function fanRow(index, fan, multiFan, shown)
       render()
     end,
     onDragEnd = function(nextValue)
-      local target
+      local now = noctalia.nowMs()
       if multiFan then
-        target = fanSliderPreviews[index] or tonumber(nextValue) or value
+        local target = fanSliderPreviews[index] or tonumber(nextValue) or value
         fanSliderPreviews[index] = nil
-        fanOptimisticTargets[index] = target
+        fanOptimisticTargets[index] = { value = target, since = now }
         dispatch({ action = "set_percent", index = index, value = target })
       else
-        target = sliderPreview or tonumber(nextValue) or value
+        local target = sliderPreview or tonumber(nextValue) or value
         sliderPreview = nil
-        optimisticTarget = target
+        optimisticTarget = { value = target, since = now }
         dispatch({ action = "set_percent", value = target })
       end
     end,
@@ -210,9 +241,9 @@ local function fanRow(index, fan, multiFan, shown)
       color = "on_surface_variant",
     }))
   end
-  table.insert(controls, ui.box({ flexGrow = 1 }))
+  table.insert(controls, ui.spacer({ flexGrow = 1 }))
 
-  return ui.row({ gap = 6, align = "center", minWidth = 320 }, {
+  return ui.row({ gap = 6, align = "center", minWidth = 300 }, {
     fanLabel,
     ui.row({ gap = 4, align = "center", flexGrow = 1 }, controls),
   })
@@ -237,7 +268,7 @@ local function loadRow()
   local cpuCount = snap.cpuCount or 0
   return ui.row({ gap = 8, align = "center" }, {
     ui.glyph({ name = "activity", size = 14, color = "on_surface_variant" }),
-    ui.label({ text = "Load avg", fontSize = 10, color = "on_surface_variant", flexGrow = 1 }),
+    ui.label({ text = noctalia.tr("panel.load_average"), fontSize = 10, color = "on_surface_variant", flexGrow = 1 }),
     loadValue(loadAvg.one or 0, loadColor(loadAvg.one or 0, cpuCount)),
     ui.label({ text = "·", fontSize = 10, color = "on_surface_variant" }),
     loadValue(loadAvg.five or 0, loadColor(loadAvg.five or 0, cpuCount)),
@@ -248,32 +279,44 @@ end
 
 local function header()
   local subtitle = tostring(snap.rpm or 0) .. " RPM"
-  local children = {
-    ui.glyph({ name = "car-fan", size = 28, color = "on_surface" }),
+  local fanGlyphProps = {
+    name = "car-fan",
+    size = 26,
+    color = snap.mode == "full" and colors.fullColor() or "on_surface",
+  }
+  if fanSpinning() then
+    fanGlyphProps.rotation = fanAngle
+  end
+
+  return ui.row({ gap = 8, align = "center" }, {
+    ui.glyph(fanGlyphProps),
     ui.column({ gap = 2, flexGrow = 1 }, {
-      ui.label({ text = noctalia.tr("panel.title"), fontSize = 16, fontWeight = "bold" }),
+      ui.label({ text = noctalia.tr("panel.title"), fontSize = 15, fontWeight = "bold" }),
       ui.label({
         text = subtitle,
-        fontSize = 12,
+        fontSize = 11,
         color = "on_surface_variant",
         maxLines = 1,
       }),
     }),
-  }
-  if monitorOnly() then
-    for _, spec in POWER_PROFILE_BUTTONS do
-      table.insert(children, powerProfileButton(spec))
-    end
-  else
-    table.insert(children, modeButton("auto", "settings-automation", noctalia.tr("panel.auto")))
-    table.insert(children, modeButton("full", "car-fan", noctalia.tr("panel.full")))
-    table.insert(children, modeButton("manual", "adjustments", noctalia.tr("panel.manual")))
-  end
-  return ui.row({ gap = 8, align = "center" }, children)
+    monitorOnly() and powerProfileSegmented() or fanModeSegmented(),
+    ui.button({
+      glyph = "settings",
+      glyphSize = 14,
+      variant = "ghost",
+      controlSize = "sm",
+      tooltip = noctalia.tr("panel.open_settings"),
+      onClick = function()
+        noctalia.openSettings()
+      end,
+    }),
+  })
 end
 
 render = function()
-  if not panelIsOpen then return end
+  if not panelIsOpen then
+    return
+  end
   local shown = shownPercent()
   local multiFan = (snap.fanCount or 0) > 1
   local children = { header() }
@@ -288,7 +331,7 @@ render = function()
   else
     if not monitorOnly() and snap.mode ~= "auto" then
       local fans = {}
-      for i, fan in snap.fans do
+      for i, fan in ipairs(snap.fans) do
         table.insert(fans, fanRow(i, fan, multiFan, shown))
       end
       table.insert(children, ui.column({ gap = 8 }, fans))
@@ -298,20 +341,61 @@ render = function()
     table.insert(children, loadRow())
   end
 
+  panel.setNeedsFrameTick(fanSpinning())
   panel.render(ui.column({ gap = 10, padding = 10, align = "stretch" }, children))
 end
 
 function onClose()
   panelIsOpen = false
+  panel.setWantsSecondTicks(false)
+  panel.setNeedsFrameTick(false)
   dispatch({ action = "panel_visible", open = false })
 end
 
 function onOpen(_context)
   panelIsOpen = true
+  panel.setWantsSecondTicks(true)
   dispatch({ action = "panel_visible", open = true })
   snap = noctalia.state.get(SNAPSHOT) or snap
   clearSliderState()
   render()
+end
+
+function onConfigChanged()
+  if not animationsEnabled() then
+    panel.setNeedsFrameTick(false)
+  end
+  render()
+end
+
+function onFrameTick(deltaMs)
+  if not fanSpinning() then
+    panel.setNeedsFrameTick(false)
+    return
+  end
+  local changed = expireOptimistic(noctalia.nowMs())
+  local dt = tonumber(deltaMs) or FRAME_STEP_MS
+  animElapsedMs += dt
+  if animElapsedMs >= FRAME_STEP_MS then
+    local step = animElapsedMs
+    animElapsedMs = 0
+    local rpm = snap.rpm or 0
+    local degPerSec = math.clamp(rpm * 0.08, 45, 540)
+    fanAngle = (fanAngle + degPerSec * (step / 1000)) % 360
+    changed = true
+  end
+  if changed then
+    render()
+  end
+end
+
+function update()
+  if not panelIsOpen then
+    return
+  end
+  if expireOptimistic(noctalia.nowMs()) then
+    render()
+  end
 end
 
 noctalia.state.watch(SNAPSHOT, function(value)
@@ -319,7 +403,7 @@ noctalia.state.watch(SNAPSHOT, function(value)
     if value.mode ~= snap.mode or value.percent ~= snap.percent then
       clearSliderState()
     else
-      for i, fan in value.fans or {} do
+      for i, fan in ipairs(value.fans or {}) do
         local previous = snap.fans[i]
         if previous and fan.pwm ~= previous.pwm then
           fanOptimisticTargets[i] = nil

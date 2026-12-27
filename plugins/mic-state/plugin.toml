@@ -1,13 +1,13 @@
 id = "pschmitt/mic-state"
 name = "Microphone State"
 version = "0.1.0"
-plugin_api = 42
+plugin_api = 63
 author = "pschmitt"
 license = "GPL-3.0-only"
 tags = ["bar", "panel", "audio", "microphone", "indicator"]
 icon = "microphone"
 description = "Microphone controls and real capture device selection for the RNNoise voice source."
-dependencies = ["pactl", "pw-dump", "pw-link", "pw-metadata"]
+dependencies = ["pactl", "pw-cli", "pw-link", "pw-metadata"]
 
 [[setting]]
 key = "capture_source"
@@ -40,6 +40,13 @@ description_key = "settings.scroll_step.description"
 default = 5
 min = 1
 max = 20
+
+[[setting]]
+key = "animations_enabled"
+type = "bool"
+label_key = "settings.animations_enabled.label"
+description_key = "settings.animations_enabled.description"
+default = true
 
 [[service]]
 id = "status"

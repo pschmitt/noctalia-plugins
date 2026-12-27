@@ -293,24 +293,40 @@ function M.selectWindow(cards, window, limit)
   return selected
 end
 
+-- Pure civil-calendar epoch calculation (Howard Hinnant's algorithm): avoids
+-- os.time() / local-TZ / DST ambiguities completely when converting UTC or
+-- fixed-offset ISO-8601 timestamps to Unix epoch seconds.
+local function daysFromCivil(year, month, day)
+  if month <= 2 then year -= 1 end
+  local era = math.floor(year / 400)
+  local yoe = year - era * 400
+  local doy = math.floor((153 * (month + (month > 2 and -3 or 9)) + 2) / 5) + day - 1
+  local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+  return era * 146097 + doe - 719468
+end
+
 local function timestamp(value)
+  if type(value) ~= "string" then return nil end
   local year, month, day, hour, minute, second, zone = value:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)(.*)$")
   if not year then return nil end
-  local localEpoch = os.time({ year = tonumber(year), month = tonumber(month), day = tonumber(day), hour = tonumber(hour), min = tonumber(minute), sec = tonumber(second) })
-  if not localEpoch then return nil end
-  local sign, zoneHour, zoneMinute = zone:match("^([+-])(%d%d):(%d%d)$")
+  local y, mo, d = tonumber(year), tonumber(month), tonumber(day)
+  local h, mi, s = tonumber(hour), tonumber(minute), tonumber(second)
+  if not y or not mo or not d or not h or not mi or not s then return nil end
+  -- Strip optional fractional seconds (e.g. ".123456+00:00" or ".000Z").
+  local tz = (zone or ""):gsub("^%.%d+", "")
+  if tz == "Z" or tz == "z" then
+    return daysFromCivil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s
+  end
+  local sign, zoneHour, zoneMinute = tz:match("^([+-])(%d%d):?(%d%d)$")
   if sign then
     local offset = (tonumber(zoneHour) * 3600) + (tonumber(zoneMinute) * 60)
     if sign == "-" then offset = -offset end
-    local utcAsLocal = os.time(os.date("!*t", localEpoch))
-    return localEpoch - (utcAsLocal - localEpoch) - offset
+    return daysFromCivil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s - offset
   end
-  if zone == "Z" then
-    local utcAsLocal = os.time(os.date("!*t", localEpoch))
-    return localEpoch - (utcAsLocal - localEpoch)
-  end
-  return localEpoch
+  return os.time({ year = y, month = mo, day = d, hour = h, min = mi, sec = s })
 end
+
+M.timestamp = timestamp
 
 -- Positive pace = burning quota faster than a flat linear rate to reset
 -- (risks running out early); negative = under budget. Thresholds are
@@ -333,6 +349,17 @@ end
 function M.paceText(pace)
   if pace == nil then return "" end
   return string.format("%+.0f%%/day", pace)
+end
+
+function M.paceTooltip(pace)
+  if pace == nil then return nil end
+  if pace > 5 then
+    return string.format("Pace %+.0f%%/day vs linear budget — burning faster than budget", pace)
+  end
+  if pace < -5 then
+    return string.format("Pace %+.0f%%/day vs linear budget — under budget", pace)
+  end
+  return string.format("Pace %+.0f%%/day vs linear budget — on track", pace)
 end
 
 -- Codex-only: manually redeemable rate-limit resets ("banked resets") granted
@@ -374,9 +401,9 @@ function M.resetText(value, omitIn)
   local epoch = timestamp(value)
   if not epoch then return value end
   local format = M.config("reset_time_format", "relative")
-  if format == "local_short" then return os.date("%a %H:%M", epoch) end
-  if format == "local_long" then return os.date("%a, %d %b %Y %H:%M", epoch) end
-  if format == "iso" then return os.date("%Y-%m-%d %H:%M", epoch) end
+  if format == "local_short" then return noctalia.formatTime("%a %H:%M", epoch) end
+  if format == "local_long" then return noctalia.formatTime("%a, %d %b %Y %H:%M", epoch) end
+  if format == "iso" then return noctalia.formatTime("%Y-%m-%d %H:%M", epoch) end
   local seconds = math.floor(os.difftime(epoch, os.time()))
   if seconds <= 0 then return "now" end
   local days = math.floor(seconds / 86400)
@@ -395,52 +422,57 @@ function M.resetAbsoluteText(value)
   if not M.validState(value) then return "—" end
   local epoch = timestamp(value)
   if not epoch then return value end
-  return os.date("%a %H:%M", epoch)
+  return noctalia.formatTime("%a %H:%M", epoch)
 end
 
-
--- Noctalia's own "color" settings (bar.color, capsule fill, ...) accept
--- either a hex value or a palette role name like "on_primary" -- see
--- docs/user/bar/index.mdx. ImageMagick's -fill only understands actual
--- colors, so a role name has to be resolved against the active custom
--- palette file first. Ported from pschmitt/battery-icon's service.luau,
--- which solved this same problem for its rendered battery bitmap.
-local paletteCache = { key = nil, colors = nil }
-
-local function roleToPaletteKey(role)
-  local out = "m"
-  for word in role:gmatch("[^_]+") do
-    out = out .. word:sub(1, 1):upper() .. word:sub(2)
-  end
-  return out
+function M.resetFullText(value)
+  if not M.validState(value) then return nil end
+  local epoch = timestamp(value)
+  if not epoch then return value end
+  return noctalia.formatTime("%a, %d %b %Y %H:%M", epoch)
 end
 
-local function resolveRoleColor(role)
-  if noctalia.getSetting("theme.source") ~= "custom" then
-    return nil -- built-in palettes aren't user files we can read directly
+-- The remaining-time fraction of a metric's window, and whether it has one at
+-- all (Copilot's category quotas don't).
+function M.ringFraction(metric)
+  local remaining = M.remainingSeconds(metric.reset)
+  local windowSeconds = M.windowSeconds(metric.window)
+  if remaining == nil or windowSeconds == nil or windowSeconds <= 0 then
+    return 0, false
   end
-  local paletteName = noctalia.getSetting("theme.custom_palette")
-  if paletteName == nil or paletteName == "" then return nil end
-  local mode = noctalia.isDarkMode() and "dark" or "light"
-  local cacheKey = paletteName .. ":" .. mode
-
-  if paletteCache.key ~= cacheKey then
-    local raw = noctalia.readFile(noctalia.expandPath("~/.config/noctalia/palettes/" .. paletteName .. ".json"))
-    local decoded = raw ~= nil and noctalia.json.decode(raw) or nil
-    paletteCache = { key = cacheKey, colors = decoded ~= nil and decoded[mode] or nil }
-  end
-
-  if paletteCache.colors == nil then return nil end
-  return paletteCache.colors[roleToPaletteKey(role)]
+  return math.clamp(remaining / windowSeconds, 0, 1), true
 end
 
--- `value` is either a hex color or a Noctalia palette role name; `fallback`
--- is the fixed hex used when it's a role name that can't be resolved
--- (built-in palette, unknown role, missing palette file, ...).
-function M.resolveColor(value, fallback)
-  if type(value) ~= "string" or value == "" then return fallback end
-  if value:match("^#%x+$") then return value end
-  return resolveRoleColor(value) or fallback
+-- The ring warms up as its window runs out (orange on the last quarter, red on
+-- the last tenth) regardless of how much of the quota is actually spent;
+-- windowless metrics get the muted role.
+local CRITICAL_REMAINING = 0.10
+local WARNING_REMAINING = 0.25
+
+function M.ringColor(fraction, hasWindow)
+  if not hasWindow then
+    return "on_surface_variant"
+  end
+  if fraction <= CRITICAL_REMAINING then
+    return M.config("panel_ring_critical_color", "error")
+  end
+  if fraction <= WARNING_REMAINING then
+    return M.config("panel_ring_warning_color", "#F5A97F")
+  end
+  return M.config("panel_ring_normal_color", "primary")
+end
+
+function M.ringTooltip(metric)
+  local fraction, hasWindow = M.ringFraction(metric)
+  local parts = {}
+  if hasWindow then
+    parts[#parts + 1] = string.format("%d%% of window remaining", math.floor(fraction * 100 + 0.5))
+  end
+  local full = M.resetFullText(metric.reset)
+  if full ~= nil then
+    parts[#parts + 1] = "Resets " .. full
+  end
+  return #parts > 0 and table.concat(parts, "\n") or nil
 end
 
 return M

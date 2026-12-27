@@ -3,12 +3,10 @@
 --
 -- Talks to the Syncthing REST API directly with noctalia.http (no external
 -- helper). Resolves the GUI URL and API key from the plugin settings, falling
--- back to Syncthing's config.xml. Publishes one JSON snapshot to
--- noctalia.state under "st.snapshot" and executes commands sent by the UI
--- entries through "st.cmd" (refresh, pause/resume all, per-folder
--- pause/resume/rescan).
-
-local statusIcon = require("./lib/status_icon.luau")
+-- back to Syncthing's config.xml (read asynchronously). Publishes native Luau
+-- tables to noctalia.state under "st.snapshot", "st.folder-detail",
+-- "st.device-qr", and "st.action", and executes commands sent by the UI entries
+-- through "st.cmd".
 
 local DEFAULT_CONFIG_PATHS = {
   "~/.local/state/syncthing/config.xml",
@@ -58,10 +56,22 @@ local pollGeneration = 0
 local pollPending = false
 local pollStartedAt = 0
 local pollAgain = false
+-- True once fetchCore succeeded; lets subsequent polls skip /rest/noauth/health
+-- and let fetchCore detect offline/401 directly.
+local lastHealthy = false
+-- Cached /rest/system/version string, cleared on offline/error/resume.
+local cachedVersion = nil
 -- Previous published snapshot, for event notifications (state transitions).
 local prevSnapshot = nil
 -- Last connection totals, for transfer-rate computation between polls.
 local lastTotals = nil
+-- Generation counter for on-demand folder detail requests so stale responses
+-- never overwrite a newer folder selection.
+local folderDetailGeneration = 0
+-- In-memory cache of generated device QR PNG paths, keyed by device ID.
+local qrCache = {}
+-- Monotonic nonce counter for action feedback events.
+local actionNonce = 0
 -- Last /rest/db/completion answer per remote device, keyed by device id:
 -- { completion, needItems, inB, outB, at }. That endpoint runs a need-count
 -- over every shared folder and costs Syncthing seconds of CPU per device on
@@ -74,14 +84,16 @@ local COMPLETION_MAX_AGE_MS = 300000
 -- as a sign the device's completion may have changed.
 local COMPLETION_TRAFFIC_BYTES = 1024
 
+-- Forward declaration.
+local poll
+
 -- ── Config resolution ────────────────────────────────────────────────────────
 
 local function trim(s)
   return noctalia.string.trim(s or "")
 end
 
--- The runtime only takes a command *line*, so every dynamic argument has to be
--- shell-quoted by hand: wrap in single quotes and escape embedded ones.
+-- Shell-quote a dynamic argument for command lines that require /bin/sh.
 local function shq(value)
   local quoted = tostring(value or ""):gsub("'", "'\\''")
   return `'{quoted}'`
@@ -100,62 +112,83 @@ local function normalizeBaseUrl(value, defaultScheme)
   return url
 end
 
--- Parsed config.xml, or false once a run found no readable file. Reading and
--- scanning that file on every poll is what blew the callback CPU budget: it is
--- tens of kilobytes, the poll runs every few seconds, and `update` gets a small
--- slice. It changes about as often as Syncthing is reconfigured, so parse it
--- once and drop the cache when the plugin settings change.
+-- Parsed config.xml, or false once a run found no readable file. Read
+-- asynchronously via noctalia.readFileAsync so disk I/O never stalls the
+-- plugin callback budget.
 local configXml = nil
 
-local function parseConfigXml()
+local function extractGuiConfig(xml, candidate)
+  -- Locate the <gui> block by index rather than with a non-greedy pattern:
+  -- `(.-)</gui>` rescans the tail of the file for every starting position.
+  -- Plain substring searches only: the pattern form of this lookup was
+  -- the call that crossed the callback CPU budget on a loaded machine.
+  local guiAttrs = ""
+  local guiBlock = ""
+  local guiAt = xml:find("<gui", 1, true)
+  while guiAt do
+    local after = xml:sub(guiAt + 4, guiAt + 4)
+    if after == " " or after == ">" or after == "\n" or after == "\t" then
+      break
+    end
+    guiAt = xml:find("<gui", guiAt + 4, true)
+  end
+  if guiAt then
+    local attrsEnd = xml:find(">", guiAt, true)
+    if attrsEnd then
+      guiAttrs = xml:sub(guiAt + 4, attrsEnd - 1)
+      local closeAt = xml:find("</gui>", attrsEnd + 1, true)
+      if closeAt then
+        guiBlock = xml:sub(attrsEnd + 1, closeAt - 1)
+      end
+    end
+  end
+  return {
+    path = noctalia.expandPath(candidate),
+    enabled = guiAttrs:match('enabled%s*=%s*"false"') == nil,
+    tls = guiAttrs:match('tls%s*=%s*"true"') ~= nil,
+    address = trim(guiBlock:match("<address>([^<]*)</address>")),
+    apiKey = trim(guiBlock:match("<apikey>([^<]*)</apikey>")),
+  }
+end
+
+local function loadConfigXmlAsync(cb)
   if configXml ~= nil then
-    return configXml or nil
+    cb(configXml or nil)
+    return
   end
   local explicit = trim(noctalia.getConfig("config_path"))
   local candidates = explicit ~= "" and { explicit } or DEFAULT_CONFIG_PATHS
-  for _, candidate in candidates do
-    local xml = noctalia.readFile(candidate)
-    if xml then
-      -- Locate the <gui> block by index rather than with a non-greedy pattern:
-      -- `(.-)</gui>` rescans the tail of the file for every starting position.
-      -- Plain substring searches only: the pattern form of this lookup was
-      -- the call that crossed the callback CPU budget on a loaded machine.
-      local guiAttrs = ""
-      local guiBlock = ""
-      local guiAt = xml:find("<gui", 1, true)
-      while guiAt do
-        local after = xml:sub(guiAt + 4, guiAt + 4)
-        if after == " " or after == ">" or after == "\n" or after == "\t" then
-          break
-        end
-        guiAt = xml:find("<gui", guiAt + 4, true)
+
+  local function tryIndex(index)
+    local candidate = candidates[index]
+    if not candidate then
+      configXml = false
+      cb(nil)
+      return
+    end
+    local queued = noctalia.readFileAsync(candidate, function(xml, _err)
+      if xml then
+        configXml = extractGuiConfig(xml, candidate)
+        cb(configXml)
+      else
+        tryIndex(index + 1)
       end
-      if guiAt then
-        local attrsEnd = xml:find(">", guiAt, true)
-        if attrsEnd then
-          guiAttrs = xml:sub(guiAt + 4, attrsEnd - 1)
-          local closeAt = xml:find("</gui>", attrsEnd + 1, true)
-          if closeAt then
-            guiBlock = xml:sub(attrsEnd + 1, closeAt - 1)
-          end
-        end
-      end
-      configXml = {
-        path = noctalia.expandPath(candidate),
-        enabled = guiAttrs:match('enabled%s*=%s*"false"') == nil,
-        tls = guiAttrs:match('tls%s*=%s*"true"') ~= nil,
-        address = trim(guiBlock:match("<address>([^<]*)</address>")),
-        apiKey = trim(guiBlock:match("<apikey>([^<]*)</apikey>")),
-      }
-      return configXml
+    end)
+    if not queued then
+      -- Bounded async read queue is full: do not poison the cache with false.
+      cb(nil)
     end
   end
-  configXml = false
-  return nil
+
+  tryIndex(1)
 end
 
-local function resolveConfig()
-  local xml = parseConfigXml()
+local function resolvePollMs()
+  local seconds = tonumber(noctalia.getConfig("poll_interval")) or 10
+  cfg.pollMs = math.clamp(seconds, 2, 300) * 1000
+end
+
+local function resolveConfig(xml)
   local scheme = (xml and xml.tls) and "https" or "http"
 
   local url = normalizeBaseUrl(noctalia.getConfig("url"), scheme)
@@ -179,8 +212,7 @@ local function resolveConfig()
   cfg.baseUrl = url
   cfg.apiKey = apiKey
   cfg.insecure = noctalia.getConfig("insecure_tls") == true
-  local seconds = tonumber(noctalia.getConfig("poll_interval")) or 10
-  cfg.pollMs = math.clamp(seconds, 2, 300) * 1000
+  resolvePollMs()
   cfg.monitored = {}
   cfg.monitoredCount = 0
   for _, id in (noctalia.getConfig("folders") or {}) do
@@ -201,7 +233,7 @@ end
 
 -- fetch(path, opts, cb) → cb(ok, status, body). opts: method, body, noauth.
 -- Everything goes through noctalia.http; a self-signed GUI certificate is
--- handled by allow_insecure_tls (plugin API 7), never by an external client.
+-- handled by allow_insecure_tls, never by an external client.
 local function fetch(path, opts, cb)
   local headers = nil
   if not opts.noauth and cfg.apiKey ~= "" then
@@ -225,7 +257,17 @@ local function fetch(path, opts, cb)
   end
 end
 
--- ── Snapshot building ────────────────────────────────────────────────────────
+-- ── Snapshot & action publishing ─────────────────────────────────────────────
+
+local function publishAction(action, ok, message)
+  actionNonce += 1
+  noctalia.state.set("st.action", {
+    n = `{noctalia.nowMs()}-{actionNonce}`,
+    action = action,
+    ok = ok,
+    message = message or "",
+  })
+end
 
 local function emptySnapshot(state, detail)
   return {
@@ -252,11 +294,10 @@ local function emptySnapshot(state, detail)
   }
 end
 
--- Absolute path to one of the composited syncthing-logo-plus-badge icons
--- (lib/status_icon.luau), for the notify() icon argument -- noctalia.notify's
--- icon path must be absolute, unlike ui.image's plugin-dir-relative paths.
-local function assetIconPath(relPath)
-  return `{noctalia.pluginDir()}/{relPath}`
+function onNotifyAction(actionId, context)
+  if actionId == "open" and type(context) == "string" and context ~= "" then
+    noctalia.openPath(context)
+  end
 end
 
 -- Desktop notifications on meaningful transitions (folder done/error, device
@@ -274,9 +315,6 @@ local function notifyTransitions(old, new)
     return
   end
 
-  -- Master switch above gates all of these; each event kind also has its own
-  -- toggle, defaulting on, so a "folder is up to date" spam source can be
-  -- silenced without losing error/device notifications.
   local notifyFolderDone = noctalia.getConfig("notify_folder_up_to_date") ~= false
   local notifyFolderError = noctalia.getConfig("notify_folder_error") ~= false
   local notifyDeviceConnected = noctalia.getConfig("notify_device_connected") ~= false
@@ -289,17 +327,23 @@ local function notifyTransitions(old, new)
   for _, f in new.folders do
     local prev = oldFolders[f.id]
     if prev then
+      local folderPath = trim(f.path)
+      local folderOpts = folderPath ~= "" and {
+        actions = { { id = "open", label = noctalia.tr("notify.open-folder") } },
+        onAction = "onNotifyAction",
+        context = folderPath,
+      } or nil
       if notifyFolderDone and prev.state == "syncing" and f.state == "idle" then
         noctalia.notify(
           noctalia.tr("toast.title"),
           noctalia.tr("notify.folder-done", { label = f.label }),
-          assetIconPath(statusIcon.path("idle"))
+          folderOpts
         )
       elseif notifyFolderError and f.state == "error" and prev.state ~= "error" then
         noctalia.notifyError(
           noctalia.tr("toast.title"),
           noctalia.tr("notify.folder-error", { label = f.label }),
-          assetIconPath(statusIcon.path("error"))
+          folderOpts
         )
       end
     end
@@ -315,14 +359,12 @@ local function notifyTransitions(old, new)
       if d.connected and notifyDeviceConnected then
         noctalia.notify(
           noctalia.tr("toast.title"),
-          noctalia.tr("notify.device-connected", { name = d.name }),
-          assetIconPath(statusIcon.badge("device-connected"))
+          noctalia.tr("notify.device-connected", { name = d.name })
         )
       elseif not d.connected and notifyDeviceDisconnected then
         noctalia.notify(
           noctalia.tr("toast.title"),
-          noctalia.tr("notify.device-disconnected", { name = d.name }),
-          assetIconPath(statusIcon.badge("device-disconnected"))
+          noctalia.tr("notify.device-disconnected", { name = d.name })
         )
       end
     end
@@ -337,12 +379,25 @@ local function publish(snapshot, generation)
   end
   pollPending = false
   pollStartedAt = 0
-  notifyTransitions(prevSnapshot, snapshot)
-  prevSnapshot = snapshot
-  local encoded = noctalia.json.encode(snapshot)
-  if encoded then
-    noctalia.state.set("st.snapshot", encoded)
+
+  if snapshot.state == "offline" or snapshot.state == "unauthorized" or snapshot.state == "unconfigured" then
+    lastHealthy = false
+    cachedVersion = nil
+    lastTotals = nil
+    completionCache = {}
+  elseif snapshot.state == "disconnected" then
+    lastTotals = nil
   end
+
+  local oldSnapshot = prevSnapshot
+  prevSnapshot = snapshot
+  noctalia.state.set("st.snapshot", snapshot)
+
+  local ok, err = pcall(notifyTransitions, oldSnapshot, snapshot)
+  if not ok then
+    noctalia.log(`[syncthing] notifyTransitions error: {tostring(err)}`)
+  end
+
   if pollAgain then
     pollAgain = false
     poll(true)
@@ -452,6 +507,9 @@ local function fetchFolderStatuses(snapshot, monitoredFolders, generation)
   local summaries = {}
 
   local function finalize()
+    if generation ~= pollGeneration then
+      return
+    end
     for _, s in summaries do
       table.insert(snapshot.folders, s)
       local t = snapshot.totals
@@ -496,6 +554,9 @@ local function fetchFolderStatuses(snapshot, monitoredFolders, generation)
       continue
     end
     fetch(`/rest/db/status?folder={noctalia.string.urlEncode(folder.id)}`, {}, function(ok, status, body)
+      if generation ~= pollGeneration then
+        return
+      end
       local parsed = ok and status < 400 and noctalia.json.decode(body) or nil
       summaries[index] = summarizeFolder(folder, parsed or { state = "error", error = `folder status HTTP {status}` })
       remaining -= 1
@@ -525,12 +586,8 @@ local function completionIsStale(cached, traffic)
 end
 
 -- Third-and-a-half stage: per-device completion, joined, then on to folder
--- statuses. /rest/system/connections (already polled) only has connection
--- stats -- no completion -- so without this a device that's still receiving
--- data this host already has (folder looks idle locally) reads as "Up to
--- Date" instead of "Syncing" on the panel's device row. Only connected,
--- unpaused devices whose cached answer is stale are queried; the rest reuse
--- the cache or keep the completion=100 default set when devicesList was built.
+-- statuses. Only connected, unpaused devices whose cached answer is stale are
+-- queried; the rest reuse the cache or keep the completion=100 default.
 local function fetchDeviceCompletions(snapshot, monitoredFolders, generation, deviceTraffic)
   local candidates = {}
   local seen = {}
@@ -561,6 +618,9 @@ local function fetchDeviceCompletions(snapshot, monitoredFolders, generation, de
   for _, candidate in candidates do
     local device = candidate.device
     fetch(`/rest/db/completion?device={noctalia.string.urlEncode(device.id)}`, {}, function(ok, status, body)
+      if generation ~= pollGeneration then
+        return
+      end
       local parsed = ok and status < 400 and noctalia.json.decode(body) or nil
       if parsed then
         device.completion = tonumber(parsed.completion) or 100
@@ -581,25 +641,35 @@ local function fetchDeviceCompletions(snapshot, monitoredFolders, generation, de
   end
 end
 
--- Second stage: the four core endpoints in parallel, joined.
+-- Second stage: the core endpoints in parallel, joined.
+-- /rest/system/version is cached until offline/reconnect/resume.
 local function fetchCore(generation)
   local endpoints = {
     system = "/rest/system/status",
     config = "/rest/config",
     connections = "/rest/system/connections",
     errors = "/rest/system/error",
-    version = "/rest/system/version",
   }
+  if cachedVersion == nil then
+    endpoints.version = "/rest/system/version"
+  end
   local results = {}
   local remaining = 0
   local failedStatus = nil
 
-  for key in endpoints do
+  for _ in endpoints do
     remaining += 1
   end
 
   local function done()
+    if generation ~= pollGeneration then
+      return
+    end
     if failedStatus then
+      lastHealthy = false
+      cachedVersion = nil
+      lastTotals = nil
+      completionCache = {}
       if failedStatus == 401 or failedStatus == 403 then
         publish(emptySnapshot("unauthorized"), generation)
       elseif failedStatus == 0 then
@@ -610,19 +680,26 @@ local function fetchCore(generation)
       return
     end
 
+    lastHealthy = true
+    if results.version then
+      cachedVersion = trim(results.version.version)
+    end
+
     local snapshot = emptySnapshot("unknown")
 
     -- Transfer rates from the delta of total in/out bytes between two polls.
     local totals = (results.connections or {}).total or {}
-    local nowClock = os.clock()
+    local nowMs = noctalia.nowMs()
     local inB = tonumber(totals.inBytesTotal) or 0
     local outB = tonumber(totals.outBytesTotal) or 0
-    if lastTotals and nowClock > lastTotals.t and inB >= lastTotals.inB then
-      local dt = nowClock - lastTotals.t
-      snapshot.rateIn = math.max(0, (inB - lastTotals.inB) / dt)
-      snapshot.rateOut = math.max(0, (outB - lastTotals.outB) / dt)
+    if lastTotals and nowMs > lastTotals.t and inB >= lastTotals.inB and outB >= lastTotals.outB then
+      local dt = (nowMs - lastTotals.t) / 1000
+      if dt > 0 then
+        snapshot.rateIn = math.max(0, (inB - lastTotals.inB) / dt)
+        snapshot.rateOut = math.max(0, (outB - lastTotals.outB) / dt)
+      end
     end
-    lastTotals = { inB = inB, outB = outB, t = nowClock }
+    lastTotals = { inB = inB, outB = outB, t = nowMs }
 
     -- Devices: remote only, split by connection state, plus the full list for
     -- the panel's Devices tab.
@@ -638,7 +715,7 @@ local function fetchCore(generation)
         snapshot.devices.configured += 1
         local info = connMap[id] or {}
         local paused = device.paused == true or info.paused == true
-        if info.paused then
+        if paused then
           snapshot.devices.paused += 1
         elseif info.connected then
           snapshot.devices.connected += 1
@@ -656,25 +733,13 @@ local function fetchCore(generation)
           address = trim(info.address),
           version = trim(info.clientVersion),
           connType = connectionType(info),
-          -- Overwritten by fetchDeviceCompletions below for connected,
-          -- unpaused devices; these are just the "nothing pending" defaults
-          -- for everyone else.
           completion = 100,
           needItems = 0,
         })
       end
     end
-    -- Not counted in snapshot.devices.configured/connected/paused (those are
-    -- remote-only, feeding the tabs()/summary "N/M connected" text) -- this
-    -- is purely an extra, always-synced, always-connected row for the
-    -- panel's device list, mirroring Syncthing's own web GUI showing "This
-    -- Device" above the remote ones. isSelf drives the row's special
-    -- handling in panel.luau (no pause button, no signal meter).
+    -- "This Device" row, mirroring Syncthing's own web GUI above remote peers.
     if myID ~= "" then
-      -- No incoming "address" for yourself the way a remote peer has one, so
-      -- show what you *are* reachable on instead: every configured listener
-      -- (tcp/quic direct listeners plus the relay announce service), same
-      -- keys Syncthing's own GUI lists under "Listeners".
       local listeners = {}
       for key in (results.system.connectionServiceStatus or {}) do
         table.insert(listeners, key)
@@ -687,7 +752,7 @@ local function fetchCore(generation)
         paused = false,
         connected = true,
         address = table.concat(listeners, ", "),
-        version = trim((results.version or {}).version),
+        version = cachedVersion or "",
         connType = "",
         completion = 100,
         needItems = 0,
@@ -752,6 +817,9 @@ local function fetchCore(generation)
 
   for key, path in endpoints do
     fetch(path, {}, function(ok, status, body)
+      if generation ~= pollGeneration then
+        return
+      end
       local parsed = ok and status < 400 and noctalia.json.decode(body) or nil
       if parsed then
         results[key] = parsed
@@ -766,7 +834,7 @@ local function fetchCore(generation)
   end
 end
 
-function poll(force)
+poll = function(_force)
   if pollPending then
     -- Still waiting on a poll that has not timed out: coalesce into it.
     if noctalia.nowMs() - pollStartedAt < STUCK_MS then
@@ -786,40 +854,48 @@ function poll(force)
   if not prevSnapshot or NEEDS_CONFIG_STATES[prevSnapshot.state] then
     configXml = nil
   end
-  resolveConfig()
 
-  if cfg.baseUrl == "" then
-    publish(emptySnapshot("unconfigured", "no-url"), generation)
-    return
-  end
-
-  fetch("/rest/noauth/health", { noauth = true }, function(ok, status)
+  loadConfigXmlAsync(function(xml)
     if generation ~= pollGeneration then
       return
     end
-    if not ok then
-      publish(emptySnapshot("offline"), generation)
+    resolveConfig(xml)
+
+    if cfg.baseUrl == "" then
+      publish(emptySnapshot("unconfigured", "no-url"), generation)
       return
     end
-    if status >= 400 and status ~= 404 then
-      publish(emptySnapshot("offline", `HTTP {status}`), generation)
+
+    if lastHealthy and cfg.apiKey ~= "" then
+      fetchCore(generation)
       return
     end
-    if cfg.apiKey == "" then
-      publish(emptySnapshot("unconfigured", "no-api-key"), generation)
-      return
-    end
-    fetchCore(generation)
+
+    fetch("/rest/noauth/health", { noauth = true }, function(ok, status)
+      if generation ~= pollGeneration then
+        return
+      end
+      if not ok then
+        publish(emptySnapshot("offline"), generation)
+        return
+      end
+      if status >= 400 and status ~= 404 then
+        publish(emptySnapshot("offline", `HTTP {status}`), generation)
+        return
+      end
+      if cfg.apiKey == "" then
+        publish(emptySnapshot("unconfigured", "no-api-key"), generation)
+        return
+      end
+      fetchCore(generation)
+    end)
   end)
 end
 
 -- ── On-demand folder details ────────────────────────────────────────────────
 
 local function publishFolderDetail(detail)
-  local encoded = noctalia.json.encode(detail)
-  if encoded then
-    noctalia.state.set("st.folder-detail", encoded)
-  end
+  noctalia.state.set("st.folder-detail", detail)
 end
 
 local function isConflictPath(path)
@@ -830,8 +906,18 @@ end
 -- are only queried after the user opens a folder, so a large Syncthing setup
 -- does not pay the cost on every bar poll.
 local function fetchFolderDetails(folderId)
+  folderDetailGeneration += 1
+  local gen = folderDetailGeneration
+
   if cfg.baseUrl == "" or cfg.apiKey == "" then
-    publishFolderDetail({ folderId = folderId, errors = {}, pending = {}, changes = {}, conflicts = {}, error = "Syncthing is not configured." })
+    publishFolderDetail({
+      folderId = folderId,
+      errors = {},
+      pending = {},
+      changes = {},
+      conflicts = {},
+      error = "Syncthing is not configured.",
+    })
     return
   end
 
@@ -839,13 +925,16 @@ local function fetchFolderDetails(folderId)
   local endpoints = {
     errors = `/rest/folder/errors?folder={encodedFolder}&page=1&perpage=20`,
     pending = `/rest/db/need?folder={encodedFolder}&page=1&perpage=20`,
-    changes = "/rest/events/disk?since=0&limit=50",
+    changes = "/rest/events/disk?since=0&limit=50&timeout=0",
   }
   local results = {}
   local failed = {}
   local remaining = 0
 
   local function finalize()
+    if gen ~= folderDetailGeneration then
+      return
+    end
     local detail = {
       folderId = folderId,
       errors = {},
@@ -920,6 +1009,9 @@ local function fetchFolderDetails(folderId)
   end
   for key, path in endpoints do
     fetch(path, {}, function(ok, status, body)
+      if gen ~= folderDetailGeneration then
+        return
+      end
       local parsed = ok and status < 400 and noctalia.json.decode(body) or nil
       if parsed then
         results[key] = parsed
@@ -936,9 +1028,22 @@ end
 
 -- ── Commands from UI entries ─────────────────────────────────────────────────
 
--- An action fires its request, then forces a fresh poll so the UI catches up.
-local function actionThenRefresh(path, opts, after)
-  fetch(path, opts, function()
+-- An action fires its request, logs/reports HTTP errors, then forces a fresh
+-- poll so the UI catches up.
+local function actionThenRefresh(actionName, path, opts, after)
+  fetch(path, opts, function(ok, status, body)
+    if not ok or status >= 400 then
+      local code = ok and status or 0
+      local detail = trim(body)
+      noctalia.log(`[syncthing] {actionName} failed: HTTP {code} {detail}`)
+      noctalia.notifyError(
+        noctalia.tr("toast.title"),
+        noctalia.tr("notify.action-failed", { status = tostring(code) })
+      )
+      publishAction(actionName, false, detail)
+    else
+      publishAction(actionName, true)
+    end
     poll(true)
     if after then
       after()
@@ -947,17 +1052,36 @@ local function actionThenRefresh(path, opts, after)
 end
 
 local function pauseAllFolders(paused)
+  local actionName = paused and "pause_all_folders" or "resume_all_folders"
   local remaining = #folderIds
   if remaining == 0 then
+    publishAction(actionName, true)
     poll(true)
     return
   end
   local body = paused and '{"paused":true}' or '{"paused":false}'
+  local failedStatus = nil
   for _, id in folderIds do
     local encodedId = noctalia.string.urlEncode(id)
-    fetch(`/rest/config/folders/{encodedId}`, { method = "PATCH", body = body }, function()
+    fetch(`/rest/config/folders/{encodedId}`, { method = "PATCH", body = body }, function(ok, status, respBody)
+      if not ok or status >= 400 then
+        local code = ok and status or 0
+        noctalia.log(`[syncthing] {actionName} ({id}) failed: HTTP {code} {trim(respBody)}`)
+        if not failedStatus then
+          failedStatus = code
+        end
+      end
       remaining -= 1
       if remaining == 0 then
+        if failedStatus ~= nil then
+          noctalia.notifyError(
+            noctalia.tr("toast.title"),
+            noctalia.tr("notify.action-failed", { status = tostring(failedStatus) })
+          )
+          publishAction(actionName, false)
+        else
+          publishAction(actionName, true)
+        end
         poll(true)
       end
     end)
@@ -969,23 +1093,20 @@ function openGui()
   if cfg.baseUrl == "" then
     noctalia.notifyError(
       noctalia.tr("toast.title"),
-      noctalia.tr("detail.no-url"),
-      assetIconPath(statusIcon.path("error"))
+      noctalia.tr("detail.no-url")
     )
     return
   end
   -- gio, not xdg-open: with XDG_CURRENT_DESKTOP=KDE (set for Qt theming under
   -- niri) but no KDE session, xdg-open takes the kfmclient path and no-ops
   -- with exit 0. gio resolves the x-scheme-handler/http default directly.
-  -- The runtime takes a command line, not an argv, so the URL is shell-quoted.
   local url = shq(cfg.baseUrl)
   noctalia.runAsync(`gio open {url} || xdg-open {url}`, function(result)
     noctalia.log(`[syncthing] openGui exit={result.exitCode} err={result.stderr}`)
     if result.exitCode ~= 0 then
       noctalia.notifyError(
         noctalia.tr("toast.title"),
-        `open failed: {noctalia.string.trim(result.stderr)}`,
-        assetIconPath(statusIcon.path("error"))
+        `open failed: {noctalia.string.trim(result.stderr)}`
       )
     end
   end, 10000)
@@ -996,22 +1117,11 @@ local function openFolder(folderId)
   if path == "" then
     noctalia.notifyError(
       noctalia.tr("toast.title"),
-      noctalia.tr("detail.no-folder-path"),
-      assetIconPath(statusIcon.path("error"))
+      noctalia.tr("detail.no-folder-path")
     )
     return
   end
-  local quotedPath = shq(path)
-  noctalia.runAsync(`gio open {quotedPath} || xdg-open {quotedPath}`, function(result)
-    noctalia.log(`[syncthing] openFolder path={path} exit={result.exitCode} err={result.stderr}`)
-    if result.exitCode ~= 0 then
-      noctalia.notifyError(
-        noctalia.tr("toast.title"),
-        `open failed: {noctalia.string.trim(result.stderr)}`,
-        assetIconPath(statusIcon.path("error"))
-      )
-    end
-  end, 10000)
+  noctalia.openPath(path)
 end
 
 local function generateDeviceQr(deviceId)
@@ -1019,34 +1129,37 @@ local function generateDeviceQr(deviceId)
   if deviceId == "" then
     return
   end
+  local cached = qrCache[deviceId]
+  if cached ~= nil then
+    noctalia.state.set("st.device-qr", { deviceId = deviceId, path = cached, error = "" })
+    return
+  end
   local dataDir, err = noctalia.pluginDataDir()
   if not dataDir then
-    noctalia.state.set("st.device-qr", noctalia.json.encode({ deviceId = deviceId, error = err or "Could not resolve plugin data directory." }))
+    noctalia.state.set("st.device-qr", {
+      deviceId = deviceId,
+      error = err or "Could not resolve plugin data directory.",
+    })
     return
   end
   local safeId = deviceId:gsub("[^%w_-]", "_")
   local path = `{dataDir}/device-id-{safeId}.png`
-  if noctalia.fileExists(path) then
-    noctalia.state.set("st.device-qr", noctalia.json.encode({ deviceId = deviceId, path = path, error = "" }))
-    return
-  end
 
-  local quotedPath = shq(path)
-  local quotedId = shq(deviceId)
-  noctalia.runAsync(`qrencode -t PNG -s 8 -m 2 -o {quotedPath} {quotedId}`, function(result)
-    if result.exitCode == 0 and noctalia.fileExists(path) then
-      noctalia.state.set("st.device-qr", noctalia.json.encode({ deviceId = deviceId, path = path, error = "" }))
+  noctalia.runAsync({ "qrencode", "-t", "PNG", "-s", "8", "-m", "2", "-o", path, deviceId }, function(result)
+    if result.exitCode == 0 then
+      qrCache[deviceId] = path
+      noctalia.state.set("st.device-qr", { deviceId = deviceId, path = path, error = "" })
     else
-      noctalia.state.set("st.device-qr", noctalia.json.encode({
+      noctalia.state.set("st.device-qr", {
         deviceId = deviceId,
         error = `Could not generate QR code: {noctalia.string.trim(result.stderr)}`,
-      }))
+      })
     end
   end, 10000)
 end
 
 noctalia.state.watch("st.cmd", function(raw)
-  local cmd = raw and noctalia.json.decode(raw) or nil
+  local cmd = type(raw) == "table" and raw or (type(raw) == "string" and noctalia.json.decode(raw) or nil)
   if not cmd or not cmd.action then
     return
   end
@@ -1061,38 +1174,43 @@ noctalia.state.watch("st.cmd", function(raw)
     end
     if #argv == 0 then
       noctalia.notifyError(noctalia.tr("toast.title"), noctalia.tr("notify.start_missing_command"))
+      publishAction("start", false)
       return
     end
     noctalia.log("[syncthing] starting with " .. table.concat(argv, " "))
     noctalia.setUpdateInterval(2000)
     noctalia.runAsync(argv, function(result)
       if result.exitCode ~= 0 then
-        noctalia.notifyError(noctalia.tr("toast.title"), trim(result.stderr))
+        local msg = trim(result.stderr)
+        noctalia.notifyError(noctalia.tr("toast.title"), msg ~= "" and msg or `exit code {result.exitCode}`)
+        publishAction("start", false, msg)
+      else
+        publishAction("start", true)
       end
       poll(true)
     end, 30000)
   elseif cmd.action == "refresh" then
     poll(true)
   elseif cmd.action == "pause_all" or cmd.action == "pause_all_devices" then
-    actionThenRefresh("/rest/system/pause", { method = "POST" })
+    actionThenRefresh(cmd.action, "/rest/system/pause", { method = "POST" })
   elseif cmd.action == "resume_all" or cmd.action == "resume_all_devices" then
-    actionThenRefresh("/rest/system/resume", { method = "POST" })
+    actionThenRefresh(cmd.action, "/rest/system/resume", { method = "POST" })
   elseif cmd.action == "pause_all_folders" then
     pauseAllFolders(true)
   elseif cmd.action == "resume_all_folders" then
     pauseAllFolders(false)
   elseif cmd.action == "folder_pause" then
-    actionThenRefresh(`/rest/config/folders/{folder}`, { method = "PATCH", body = '{"paused":true}' })
+    actionThenRefresh("folder_pause", `/rest/config/folders/{folder}`, { method = "PATCH", body = '{"paused":true}' })
   elseif cmd.action == "folder_resume" then
-    actionThenRefresh(`/rest/config/folders/{folder}`, { method = "PATCH", body = '{"paused":false}' })
+    actionThenRefresh("folder_resume", `/rest/config/folders/{folder}`, { method = "PATCH", body = '{"paused":false}' })
   elseif cmd.action == "device_pause" then
-    actionThenRefresh(`/rest/config/devices/{folder}`, { method = "PATCH", body = '{"paused":true}' })
+    actionThenRefresh("device_pause", `/rest/config/devices/{folder}`, { method = "PATCH", body = '{"paused":true}' })
   elseif cmd.action == "device_resume" then
-    actionThenRefresh(`/rest/config/devices/{folder}`, { method = "PATCH", body = '{"paused":false}' })
+    actionThenRefresh("device_resume", `/rest/config/devices/{folder}`, { method = "PATCH", body = '{"paused":false}' })
   elseif cmd.action == "rescan" then
-    actionThenRefresh(`/rest/db/scan?folder={folder}`, { method = "POST" })
+    actionThenRefresh("rescan", `/rest/db/scan?folder={folder}`, { method = "POST" })
   elseif cmd.action == "folder_rescan_details" then
-    actionThenRefresh(`/rest/db/scan?folder={folder}`, { method = "POST" }, function()
+    actionThenRefresh("folder_rescan_details", `/rest/db/scan?folder={folder}`, { method = "POST" }, function()
       fetchFolderDetails(folderId)
     end)
   elseif cmd.action == "open_gui" then
@@ -1112,6 +1230,20 @@ function onConfigChanged()
   -- config_path may now point elsewhere, and a user who just fixed their
   -- Syncthing setup expects the next poll to pick it up.
   configXml = nil
+  lastHealthy = false
+  cachedVersion = nil
+  poll(true)
+end
+
+function onSuspend()
+  lastTotals = nil
+end
+
+function onResume()
+  lastTotals = nil
+  cachedVersion = nil
+  lastHealthy = false
+  completionCache = {}
   poll(true)
 end
 
@@ -1121,9 +1253,9 @@ function onIpc(event)
   elseif event == "open" then
     openGui()
   elseif event == "pause" then
-    actionThenRefresh("/rest/system/pause", { method = "POST" })
+    actionThenRefresh("pause_all", "/rest/system/pause", { method = "POST" })
   elseif event == "resume" then
-    actionThenRefresh("/rest/system/resume", { method = "POST" })
+    actionThenRefresh("resume_all", "/rest/system/resume", { method = "POST" })
   end
 end
 
@@ -1132,4 +1264,6 @@ function update()
   poll(false)
 end
 
-resolveConfig()
+resolvePollMs()
+noctalia.setUpdateInterval(cfg.pollMs)
+poll(false)

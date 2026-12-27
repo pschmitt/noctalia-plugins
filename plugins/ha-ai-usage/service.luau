@@ -5,6 +5,8 @@
 
 local shared = require("./shared.luau")
 local inFlight = false
+local inFlightSince = 0
+local IN_FLIGHT_TIMEOUT_MS = 45000
 local generation = 0
 
 local SUPPORTED_INTEGRATIONS = {
@@ -19,35 +21,98 @@ local function intervalMs()
   return math.max(10, math.min(3600, seconds)) * 1000
 end
 
--- Secrets are read from disk through a short per-path cache. Every request
--- used to re-read the server and token files, and a synchronous readFile on a
--- busy disk (seen on a loaded laptop) stalled the callback past Noctalia's CPU
--- budget. They only change when sops-nix rotates them, so a minute is plenty;
--- failures are never cached.
+-- Consolidated state snapshot: published in a single noctalia.state.set call
+-- per transition so bar.luau and panel.luau wake once instead of five times.
+local currentState = {
+  items = {},
+  problems = {},
+  error = "",
+  refreshing = false,
+  refreshed_at = 0,
+}
+
+local function publishState(patch)
+  if type(patch) == "table" then
+    if patch.items ~= nil then currentState.items = patch.items end
+    if patch.problems ~= nil then currentState.problems = patch.problems end
+    if patch.error ~= nil then currentState.error = patch.error end
+    if patch.refreshing ~= nil then currentState.refreshing = patch.refreshing end
+    if patch.refreshed_at ~= nil then currentState.refreshed_at = patch.refreshed_at end
+  end
+  noctalia.state.set("ha_ai_usage.state", {
+    items = currentState.items,
+    problems = currentState.problems,
+    error = currentState.error,
+    refreshing = currentState.refreshing,
+    refreshed_at = currentState.refreshed_at,
+  })
+end
+
+local function publishError(message, extra)
+  local patch = {
+    error = message,
+    refreshing = false,
+    refreshed_at = noctalia.nowMs(),
+  }
+  if type(extra) == "table" then
+    for k, v in pairs(extra) do patch[k] = v end
+  end
+  publishState(patch)
+end
+
+-- Secrets are read asynchronously via readFileAsync through a short per-path
+-- cache so a busy disk never blocks the plugin VM or crosses the CPU budget.
 local SECRET_TTL_MS = 60000
 local secretCache = {}
 
-local function readSecret(setting)
+local function readSecretAsync(setting, callback)
   local path = shared.trim(noctalia.getConfig(setting))
-  if path == "" then return nil, "not configured" end
+  if path == "" then
+    callback(nil, "not configured")
+    return
+  end
   local cached = secretCache[path]
   local now = noctalia.nowMs()
   if cached ~= nil and now - cached.at < SECRET_TTL_MS then
-    return cached.value
+    callback(cached.value, nil)
+    return
   end
-  local content, err = noctalia.readFile(path)
-  local value = content and shared.trim(content) or ""
-  if value == "" then
-    secretCache[path] = nil
-    return nil, err or "empty or unreadable"
+  local queued = noctalia.readFileAsync(path, function(content, err)
+    local value = content and shared.trim(content) or ""
+    if value == "" then
+      secretCache[path] = nil
+      callback(nil, err or "empty or unreadable")
+      return
+    end
+    secretCache[path] = { value = value, at = noctalia.nowMs() }
+    callback(value, nil)
+  end)
+  if not queued then
+    callback(nil, "secret read queue full")
   end
-  secretCache[path] = { value = value, at = now }
-  return value
 end
 
-local function publishError(message)
-  noctalia.state.set("ha_ai_usage.error", message)
-  noctalia.state.set("ha_ai_usage.refreshing", false)
+local function withCredentials(callback)
+  local server, serverErr = nil, nil
+  local token, tokenErr = nil, nil
+  local pending = 2
+  local function done()
+    pending -= 1
+    if pending > 0 then return end
+    if not server or not token then
+      callback(nil, nil, "Home Assistant " .. (serverErr or tokenErr or "credentials are unavailable"))
+      return
+    end
+    callback((server:gsub("/+$", "")), token, nil)
+  end
+  readSecretAsync("server_file", function(value, err)
+    server, serverErr = value, err
+    done()
+  end)
+  readSecretAsync("token_file", function(value, err)
+    token, tokenErr = value, err
+    done()
+  end)
 end
 
 -- Broken integration instances. HA's REST API cannot list Repairs issues or
@@ -72,6 +137,8 @@ local STATE_TEXT = {
   not_loaded = "Not loaded",
 }
 local noDataSince = {}
+local hasCompletedInitialPoll = false
+local notifiedProblems = {}
 
 local function setupDetail(entry)
   local text = STATE_TEXT[entry.state] or ("State: " .. tostring(entry.state))
@@ -117,6 +184,34 @@ local function computeProblems(entries, liveEntries)
   return problems
 end
 
+-- Notify once per integration transitioning into a broken state (skipping
+-- already-broken entries present on the very first poll after startup).
+local function notifyProblemTransitions(problems)
+  local active = {}
+  for _, problem in ipairs(problems) do
+    local key = tostring(problem.entry_id or problem.title)
+    active[key] = true
+    if hasCompletedInitialPoll and not notifiedProblems[key] then
+      noctalia.notifyError(
+        "AI usage: " .. tostring(problem.title),
+        tostring(problem.detail),
+        {
+          actions = {
+            { id = "open_integration", label = "Open in Home Assistant" },
+          },
+          onAction = "onProblemNotificationAction",
+          context = "/config/integrations/integration/" .. tostring(problem.domain),
+        }
+      )
+    end
+    notifiedProblems[key] = true
+  end
+  for key in pairs(notifiedProblems) do
+    if not active[key] then notifiedProblems[key] = nil end
+  end
+  hasCompletedInitialPoll = true
+end
+
 -- The runtime only takes a command *line*, so a dynamic argument has to be
 -- shell-quoted by hand: wrap in single quotes and escape embedded ones.
 local function shq(value)
@@ -131,28 +226,42 @@ end
 -- directly. Ported from this repo's syncthing plugin, which solved the same
 -- problem for its own "open web GUI" button.
 local function openDashboard(pathOverride)
-  local server, serverErr = readSecret("server_file")
-  if not server then
-    noctalia.state.set("ha_ai_usage.error", "Home Assistant " .. (serverErr or "credentials are unavailable"))
-    return
-  end
-  local path = shared.trim(pathOverride or noctalia.getConfig("panel_dashboard_path"))
-  if path == "" then path = "/" end
-  if path:sub(1, 1) ~= "/" then path = "/" .. path end
-  local url = shq(server:gsub("/+$", "") .. path)
-  noctalia.runAsync("gio open " .. url .. " || xdg-open " .. url, function(result)
-    if result.exitCode ~= 0 then
-      noctalia.log("ha-ai-usage: open dashboard failed: " .. shared.trim(result.stderr))
+  readSecretAsync("server_file", function(server, serverErr)
+    if not server then
+      publishError("Home Assistant " .. (serverErr or "credentials are unavailable"))
+      return
     end
-  end, 10000)
+    local path = shared.trim(pathOverride or noctalia.getConfig("panel_dashboard_path"))
+    if path == "" then path = "/" end
+    if path:sub(1, 1) ~= "/" then path = "/" .. path end
+    local url = shq(server:gsub("/+$", "") .. path)
+    noctalia.runAsync("gio open " .. url .. " || xdg-open " .. url, function(result)
+      if result.exitCode ~= 0 then
+        noctalia.log("ha-ai-usage: open dashboard failed: " .. shared.trim(result.stderr))
+      end
+    end, 10000)
+  end)
+end
+
+function onProblemNotificationAction(id, path)
+  if id == "open_integration" and type(path) == "string" and path ~= "" then
+    openDashboard(path)
+  end
 end
 
 local function discoveryTemplate(monitors)
   local encoded = noctalia.json.encode(monitors)
+  -- Pre-filter states.sensor in Python/Jinja with a single anchored prefix
+  -- regex instead of looping over every unrelated sensor on large HA instances.
+  local prefixes = {}
+  for _, monitor in ipairs(monitors) do
+    prefixes[#prefixes + 1] = (monitor.prefix:gsub("%.", "\\."))
+  end
+  local prefixPattern = noctalia.json.encode("^(" .. table.concat(prefixes, "|") .. ")")
   local template = [[
 {%- set monitors = __MONITORS__ -%}
 {%- set ns = namespace(items=[]) -%}
-{%- for item in states.sensor -%}
+{%- for item in states.sensor | selectattr('entity_id', 'match', __PREFIX_PATTERN__) -%}
   {%- set id = item.entity_id -%}
   {%- for monitor in monitors -%}
     {%- set claude = monitor.id == 'claude' and (id.endswith('_session_usage') or id.endswith('_week_usage')) -%}
@@ -199,15 +308,19 @@ local function discoveryTemplate(monitors)
 {%- endfor -%}
 {{- {"items": ns.items, "live_entries": live.ids} | tojson -}}
 ]]
-  return template:gsub("__MONITORS__", encoded)
+  return (template:gsub("__MONITORS__", function() return encoded end):gsub("__PREFIX_PATTERN__", function() return prefixPattern end))
 end
 
 local function requestMetrics(server, token, requestGeneration, monitors, failures, entries)
   if #monitors == 0 then
     inFlight = false
-    noctalia.state.set("ha_ai_usage.problems", computeProblems(entries, nil))
-    noctalia.state.set("ha_ai_usage.items", {})
-    publishError(#failures > 0 and ("Integration discovery failed: " .. table.concat(failures, ", ")) or "No supported, enabled AI usage integrations were found")
+    inFlightSince = 0
+    local problems = computeProblems(entries, nil)
+    notifyProblemTransitions(problems)
+    publishError(
+      #failures > 0 and ("Integration discovery failed: " .. table.concat(failures, ", ")) or "No supported, enabled AI usage integrations were found",
+      { problems = problems, items = {} }
+    )
     return
   end
   local started = noctalia.http({
@@ -219,27 +332,33 @@ local function requestMetrics(server, token, requestGeneration, monitors, failur
   }, function(response)
     if requestGeneration ~= generation then return end
     inFlight = false
-    noctalia.state.set("ha_ai_usage.refreshing", false)
+    inFlightSince = 0
     if not response.ok or response.status ~= 200 then
-      noctalia.state.set("ha_ai_usage.problems", computeProblems(entries, nil))
-      publishError("Home Assistant usage discovery failed (HTTP " .. tostring(response.status) .. ")")
+      local problems = computeProblems(entries, nil)
+      publishError("Home Assistant usage discovery failed (HTTP " .. tostring(response.status) .. ")", { problems = problems })
       return
     end
     local decoded = noctalia.json.decode(response.body or "")
     local items = type(decoded) == "table" and decoded.items or nil
     if type(items) ~= "table" then
-      noctalia.state.set("ha_ai_usage.problems", computeProblems(entries, nil))
-      publishError("Home Assistant returned invalid usage data")
+      local problems = computeProblems(entries, nil)
+      publishError("Home Assistant returned invalid usage data", { problems = problems })
       return
     end
     local liveEntries = type(decoded.live_entries) == "table" and decoded.live_entries or {}
-    noctalia.state.set("ha_ai_usage.problems", computeProblems(entries, liveEntries))
-    noctalia.state.set("ha_ai_usage.items", items)
-    noctalia.state.set("ha_ai_usage.error", #failures > 0 and ("Integration lookup issue: " .. table.concat(failures, ", ")) or "")
-    noctalia.state.set("ha_ai_usage.refreshed_at", os.time())
+    local problems = computeProblems(entries, liveEntries)
+    notifyProblemTransitions(problems)
+    publishState({
+      items = items,
+      problems = problems,
+      error = #failures > 0 and ("Integration lookup issue: " .. table.concat(failures, ", ")) or "",
+      refreshing = false,
+      refreshed_at = noctalia.nowMs(),
+    })
   end)
   if not started then
     inFlight = false
+    inFlightSince = 0
     publishError("Could not start Home Assistant usage discovery")
   end
 end
@@ -299,20 +418,25 @@ local function discoverIntegrations(server, token, requestGeneration)
 end
 
 local function refresh()
-  if inFlight then return end
-  inFlight = true
-  noctalia.state.set("ha_ai_usage.refreshing", true)
-
-  local server, serverErr = readSecret("server_file")
-  local token, tokenErr = readSecret("token_file")
-  if not server or not token then
-    inFlight = false
-    publishError("Home Assistant " .. (serverErr or tokenErr or "credentials are unavailable"))
+  local now = noctalia.nowMs()
+  if inFlight and now - inFlightSince < IN_FLIGHT_TIMEOUT_MS then
     return
   end
-
+  inFlight = true
+  inFlightSince = now
   generation += 1
-  discoverIntegrations(server:gsub("/+$", ""), token, generation)
+  local requestGeneration = generation
+
+  withCredentials(function(server, token, err)
+    if requestGeneration ~= generation then return end
+    if err or not server or not token then
+      inFlight = false
+      inFlightSince = 0
+      publishError(err or "Home Assistant credentials are unavailable")
+      return
+    end
+    discoverIntegrations(server, token, requestGeneration)
+  end)
 end
 
 noctalia.state.watch("ha_ai_usage.command", function(command)
@@ -331,7 +455,22 @@ function update()
 end
 
 function onConfigChanged()
+  secretCache = {}
   noctalia.setUpdateInterval(intervalMs())
+  refresh()
+end
+
+function onSuspend()
+  generation += 1
+  inFlight = false
+  inFlightSince = 0
+end
+
+function onResume()
+  generation += 1
+  inFlight = false
+  inFlightSince = 0
+  noDataSince = {}
   refresh()
 end
 

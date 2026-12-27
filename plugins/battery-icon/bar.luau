@@ -1,18 +1,28 @@
 --!nonstrict
--- Battery icon bar widget — displays the pre-rendered PNG from the
--- service (percentage baked directly into the icon body). Left-click opens
--- the power panel.
+-- Battery icon bar & lockscreen widget — displays the pre-rendered PNG from
+-- the service (percentage baked directly into the icon body).
 
-local state = noctalia.state.get("battery_icon")
-local details = noctalia.state.get("battery_icon.details") or {}
+local STATE_KEY = "battery_icon.state"
+local COMMAND_KEY = "battery_icon.command"
+
+local snapshot = noctalia.state.get(STATE_KEY) or {}
+local commandSeq = 0
+
+local function sendCommand(payload)
+  commandSeq += 1
+  payload.n = tostring(noctalia.nowMs()) .. "-" .. tostring(commandSeq)
+  noctalia.state.set(COMMAND_KEY, payload)
+end
 
 local function tooltipRows()
-  local status = state.charging and noctalia.tr("tooltip.charging")
+  local icon = snapshot.icon or {}
+  local details = snapshot.details or {}
+  local status = icon.charging and noctalia.tr("tooltip.charging")
     or (details.plugged and noctalia.tr("tooltip.plugged") or "")
   local rows = {
     {
       key = noctalia.tr("tooltip.battery"),
-      value = tostring(state.percent or 0) .. "%",
+      value = tostring(icon.percent or 0) .. "%",
     },
   }
   if status ~= "" then
@@ -42,8 +52,15 @@ local function tooltipRows()
 end
 
 local function render()
-  if state == nil or state.path == nil then
-    if barWidget then barWidget.setVisible(false) end
+  local icon = snapshot.icon
+  local details = snapshot.details or {}
+
+  if icon == nil or icon.path == nil or icon.path == "" then
+    if barWidget then
+      barWidget.setVisible(false)
+    elseif desktopWidget then
+      desktopWidget.setVisible(false)
+    end
     return
   end
 
@@ -59,44 +76,38 @@ local function render()
     -- fit="contain": the rendered PNG is 128x64 (2:1, wider than the
     -- battery body itself to leave room for either the terminal or charging
     -- bolt) — without contain, a mismatched display box stretches it.
-    ui.image({ path = state.path, width = width, height = height, fit = "contain" })
+    ui.image({ path = icon.path, width = width, height = height, fit = "contain" })
   )
 
-  if barWidget then barWidget.setVisible(true) end
-  local renderer = barWidget or desktopWidget
-  if renderer then renderer.render(ui.row({ gap = 4, align = "center" }, children)) end
-  if barWidget then barWidget.setTooltip(tooltipRows()) end
+  if barWidget then
+    barWidget.setVisible(true)
+    barWidget.render(ui.row({ gap = 4, align = "center" }, children))
+    barWidget.setTooltip(tooltipRows())
+  elseif desktopWidget then
+    desktopWidget.setVisible(true)
+    desktopWidget.render(ui.row({ gap = 4, align = "center" }, children))
+  end
 end
 
-noctalia.state.watch("battery_icon", function(val)
-  state = val
-  render()
-end)
-
-noctalia.state.watch("battery_icon.details", function(value)
-  if type(value) == "table" then
-    details = value
+noctalia.state.watch(STATE_KEY, function(val)
+  if type(val) == "table" then
+    snapshot = val
     render()
   end
 end)
 
-render()
-
-function update()
+function onConfigChanged()
   render()
-end
-
-function onClick()
-  runAction("action_left_click")
 end
 
 -- Configurable bar actions follow the same scroll convention as Noctalia's
 -- built-in widgets: positive steps are scroll-down.
 local function toggleCaffeine()
-  local details = noctalia.state.get("battery_icon.details") or {}
-  noctalia.state.set("battery_icon.command", {
+  local current = snapshot.details and snapshot.details.caffeineEnabled == true
+  sendCommand({
     action = "set_caffeine",
-    enabled = details.caffeineEnabled ~= true,
+    enabled = not current,
+    showOsd = true,
   })
 end
 
@@ -105,16 +116,20 @@ local ACTIONS = {
     noctalia.togglePanel("pschmitt/battery-icon:power")
   end,
   cycle_power_profile = function()
-    noctalia.runAsync("noctalia msg power-cycle", function(_result) end, 5000)
+    sendCommand({ action = "cycle_power_profile", showOsd = true })
   end,
   toggle_caffeine = toggleCaffeine,
 }
 
-function runAction(settingKey)
+local function runAction(settingKey)
   local action = ACTIONS[noctalia.getConfig(settingKey)]
   if action then
     action()
   end
+end
+
+function onClick()
+  runAction("action_left_click")
 end
 
 function onRightClick()
@@ -128,3 +143,5 @@ end
 function onScroll(_axis, steps, _startsGesture)
   runAction(steps > 0 and "action_scroll_down" or "action_scroll_up")
 end
+
+render()

@@ -3,7 +3,7 @@
 id = "pschmitt/lan-mouse"
 name = "Lan Mouse"
 version = "0.4.0"
-plugin_api = 42
+plugin_api = 63
 author = "pschmitt"
 license = "GPL-3.0-only"
 tags = ["bar", "indicator", "utility"]

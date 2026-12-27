@@ -5,7 +5,7 @@
 id = "pschmitt/screencast"
 name = "Screencast Indicator"
 version = "0.7.0"
-plugin_api = 42
+plugin_api = 63
 author = "pschmitt"
 license = "GPL-3.0-only"
 tags = ["bar", "indicator", "utility"]

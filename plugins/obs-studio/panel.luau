@@ -2,7 +2,7 @@
 
 local SNAPSHOT = "obs.snapshot"
 local COMMAND = "obs.command"
-
+local PANEL_OPEN_KEY = "obs.panel_open"
 
 local snap = noctalia.state.get(SNAPSHOT) or {
   connected = false,
@@ -27,12 +27,19 @@ local render
 
 -- Toggles answer optimistically: a clicked button flips at once and pulses
 -- until the service's snapshot confirms the new state (or PENDING_TIMEOUT_MS
--- passes, which also covers a command OBS rejected). Pulsing runs on the
--- panel's frame tick, so a panel with nothing pending ticks not at all.
+-- passes, which also covers a command OBS rejected). Frame ticks are throttled
+-- to FRAME_STEP_MS so the panel never re-renders at 60-144 Hz.
 local PENDING_TIMEOUT_MS = 3000
+local LAUNCH_TIMEOUT_MS = 15000
 local PULSE_PERIOD_MS = 900
+local FRAME_STEP_MS = 50
+local SPIN_DEG_STEP = 30
+
 local pendingToggles = {}
+local startingObsSince = nil
 local pulseMs = 0
+local frameAccumMs = 0
+local busyRotation = 0
 
 local function nowMs()
   return noctalia.nowMs()
@@ -43,26 +50,48 @@ local function animationsOn()
 end
 
 local function hasPending()
-  return next(pendingToggles) ~= nil
+  return next(pendingToggles) ~= nil or startingObsSince ~= nil
+end
+
+local function busyGlyph()
+  if animationsOn() then
+    return ui.glyph({ name = "loader-2", rotation = busyRotation })
+  end
+  return "hourglass"
+end
+
+local function syncTickers()
+  local busy = panelIsOpen and hasPending()
+  local animated = animationsOn()
+  panel.setNeedsFrameTick(busy and animated)
+  panel.setWantsSecondTicks(busy and not animated)
+end
+
+local function expirePending(now)
+  local changed = false
+  for field, pending in pairs(pendingToggles) do
+    if now - pending.since >= PENDING_TIMEOUT_MS then
+      pendingToggles[field] = nil
+      changed = true
+    end
+  end
+  if startingObsSince ~= nil and now - startingObsSince >= LAUNCH_TIMEOUT_MS then
+    startingObsSince = nil
+    changed = true
+  end
+  return changed
 end
 
 local function dispatch(payload)
   reqId += 1
-  payload.requestId = tostring(os.time()) .. "-" .. tostring(reqId)
+  payload.requestId = tostring(nowMs()) .. "-" .. tostring(reqId)
   noctalia.state.set(COMMAND, payload)
 end
 
--- Same header shape as pschmitt/ha's list view and pschmitt/syncthing's
--- top-level view: a bare branded logo (it already carries its own color/
--- shape, so no boxed-glyph treatment), title + a small connection-status
--- line stacked beside it, and ghost icon buttons at the trailing edge.
 local function header()
   local statusText = snap.connected
     and noctalia.tr("panel.connected")
     or (snap.error ~= "" and snap.error or noctalia.tr("tooltip.disconnected"))
-  -- Unlike pschmitt/ha's always-neutral status line, red text (not just a
-  -- red dot) is deliberate here: "not connected" isn't a passive status,
-  -- it means none of the panel's controls will do anything until OBS starts.
   local statusColor = snap.connected and "primary" or "error"
 
   local left = ui.row({ align = "center", gap = 8 }, {
@@ -111,8 +140,6 @@ local function currentSceneIndex()
   return 0
 end
 
--- A dropdown rather than one button per scene: OBS setups with a dozen-plus
--- scenes turned the old button list into more scrolling than switching.
 local function sceneSelect()
   if #snap.scenes == 0 then
     return ui.label({
@@ -147,7 +174,7 @@ local function quickActionButton(spec)
     tooltip = spec.tooltip,
     controlSize = "sm",
     onClick = function()
-      if spec.field ~= nil and animationsOn() then
+      if spec.field ~= nil then
         pendingToggles[spec.field] = { from = spec.active == true, since = nowMs() }
         render()
       end
@@ -163,10 +190,6 @@ local function quickActionButton(spec)
   return ui.row({ key = spec.key .. "-pulse", opacity = opacity }, { button })
 end
 
--- The scene dropdown and the record/stream/virtualcam/mute toggles share one
--- row: each toggle is individually hideable (panel_show_*_button), and the
--- dropdown takes whatever space they leave (flexGrow) rather than owning a
--- row -- and a "Scenes" label -- of its own.
 local function actionsRow()
   local children = {}
 
@@ -242,20 +265,9 @@ local function customButtonAction(button)
   return function() end
 end
 
-
--- Plain ui.button only takes a theme variant (primary/ghost/outline/...),
--- not an arbitrary background, so a button with a configured `bg`/`fg`
--- renders as a colored row (fill, radius, size) with a real ghost-variant
--- ui.button *inside* it doing the actual click handling and glyph/text
--- tint (color = fg is a supported ui.button prop, confirmed via
--- pschmitt/syncthing's own row icon buttons). The click handler deliberately
--- lives on the button, not the row: an onClick on a plain ui.row was
--- observed to also dismiss the panel itself on click, unlike a real button.
--- Buttons backed by a filter (see pollButtonStates in service.luau) show
--- whether it's currently enabled: `selected` on the plain-button branch is a
--- real ui.button prop (same on/off look the quick-action toggles use via
--- variant swaps); the colored branch instead gets a bright ring, since
--- `selected`'s own look is a variant swap that would fight a custom bg.
+-- Plain ui.button uses theme variants; for buttons with explicit custom bg/fg
+-- colors, render a clickable ui.row with glyph + label tinted with button.fg
+-- so we never pass invalid props to ui.button.
 local function customButtonWidget(button, index)
   local key = "obs-custom-button-" .. tostring(index)
   local label = button.label
@@ -266,42 +278,35 @@ local function customButtonWidget(button, index)
       text = label,
       glyph = button.icon,
       variant = active and "outline" or "ghost",
+      selected = active,
       flexGrow = 1,
       onClick = customButtonAction(button),
     })
+  end
+  local fg = button.fg or "on_surface"
+  local rowChildren = {
+    ui.glyph({ name = button.icon, size = 15, color = fg }),
+    ui.label({ text = label, fontSize = 12, fontWeight = "medium", color = fg, maxLines = 1 }),
+  }
+  if active then
+    table.insert(rowChildren, ui.box({ width = 6, height = 6, radius = 3, fill = "primary" }))
   end
   return ui.row({
     key = key,
     flexGrow = 1,
     height = 36,
+    paddingH = 10,
+    gap = 6,
     radius = 8,
     align = "center",
     justify = "center",
     fill = button.bg or "surface_container",
     border = active and "primary" or nil,
     borderWidth = active and 2 or nil,
-  }, {
-    ui.button({
-      text = label,
-      glyph = button.icon,
-      variant = "ghost",
-      color = button.fg or "on_surface",
-      flexGrow = 1,
-      height = 36,
-      onClick = customButtonAction(button),
-    }),
-    active and ui.box({ width = 6, height = 6, radius = 3, fill = "primary" }) or nil,
-  })
+    onClick = customButtonAction(button),
+  }, rowChildren)
 end
 
--- Explicit keys throughout (button, row, and the grid's own outer column)
--- because this grid only exists in the tree once OBS is connected -- it's
--- not just re-rendered but newly inserted whenever the not-running prompt
--- swaps out for it. Without stable keys, that live swap (as opposed to a
--- fresh onOpen() mount) was observed to leave the grid's layout garbled
--- until the panel was closed and reopened.
--- Each button has flexGrow = 1, allowing Noctalia's Flex layout to divide
--- the row's available space equally among columns regardless of ui_scale.
 local function customButtons()
   if #snap.customButtons == 0 then return nil end
   local columns = math.max(1, math.min(4, tonumber(noctalia.getConfig("custom_buttons_columns")) or 2))
@@ -322,21 +327,23 @@ local function customButtons()
   return ui.column({ key = "obs-custom-buttons-grid", gap = 8 }, rows)
 end
 
--- Shown instead of the quick-action row while OBS itself isn't reachable --
--- toggling recording/streaming/etc. or picking a scene can't do anything
--- without a running obs-websocket to talk to, so those buttons would just
--- fail. Offers to start it with the configured launch_command instead.
--- No repeat of the "isn't running" text here -- the header's status line
--- (red dot + text) already says that.
 local function notRunningPrompt()
+  local starting = startingObsSince ~= nil
   return ui.column({ key = "obs-not-running", gap = 8, align = "center", padding = 16 }, {
     ui.glyph({ name = "video-off", size = 28, color = "on_surface_variant" }),
     ui.button({
       key = "obs-start-button",
-      text = noctalia.tr("panel.start_obs"),
-      glyph = "player-play",
+      text = starting and noctalia.tr("panel.starting_obs") or noctalia.tr("panel.start_obs"),
+      glyph = starting and busyGlyph() or "player-play",
       variant = "primary",
-      onClick = function() dispatch({ action = "obs_cmd" }) end,
+      enabled = not starting,
+      onClick = function()
+        if startingObsSince ~= nil then return end
+        startingObsSince = nowMs()
+        frameAccumMs = 0
+        dispatch({ action = "obs_cmd" })
+        render()
+      end,
     }),
   })
 end
@@ -365,7 +372,7 @@ end
 
 local function render_()
   if not panelIsOpen then return end
-  panel.setNeedsFrameTick(hasPending() and animationsOn())
+  syncTickers()
   local body = {}
 
   if snap.connected then
@@ -399,9 +406,6 @@ local function render_()
     end
   end
 
-  -- The custom-buttons grid has no fixed size (as many rows as the config
-  -- file declares), so the body scrolls rather than the panel growing or
-  -- clipping past its configured height. The header stays put above it.
   local children = {
     header(),
     ui.separator({}),
@@ -415,6 +419,7 @@ render = render_
 function onOpen(_context)
   panelIsOpen = true
   snap = noctalia.state.get(SNAPSHOT) or snap
+  noctalia.state.set(PANEL_OPEN_KEY, true)
   dispatch({ action = "refresh" })
   render()
 end
@@ -422,32 +427,62 @@ end
 function onClose()
   panelIsOpen = false
   pendingToggles = {}
+  startingObsSince = nil
   panel.setNeedsFrameTick(false)
+  panel.setWantsSecondTicks(false)
+  noctalia.state.set(PANEL_OPEN_KEY, false)
+end
+
+function onExit()
+  panelIsOpen = false
+  noctalia.state.set(PANEL_OPEN_KEY, false)
+end
+
+function onConfigChanged()
+  render()
+end
+
+function update()
+  if not panelIsOpen or not hasPending() then
+    panel.setWantsSecondTicks(false)
+    return
+  end
+  if expirePending(nowMs()) then
+    render()
+  end
 end
 
 function onFrameTick(deltaMs)
-  local now = nowMs()
-  for field, pending in pairs(pendingToggles) do
-    if now - pending.since >= PENDING_TIMEOUT_MS then
-      pendingToggles[field] = nil
-    end
+  if not panelIsOpen or not hasPending() or not animationsOn() then
+    syncTickers()
+    return
   end
+  local expired = expirePending(nowMs())
   if not hasPending() then
-    panel.setNeedsFrameTick(false)
     render()
     return
   end
-  pulseMs += tonumber(deltaMs) or 16
-  render()
+  local dt = tonumber(deltaMs) or 16
+  pulseMs += dt
+  frameAccumMs += dt
+  if frameAccumMs >= FRAME_STEP_MS or expired then
+    frameAccumMs = frameAccumMs % FRAME_STEP_MS
+    if startingObsSince ~= nil then
+      busyRotation = (busyRotation + SPIN_DEG_STEP) % 360
+    end
+    render()
+  end
 end
 
 noctalia.state.watch(SNAPSHOT, function(value)
   if type(value) == "table" then
     for field, pending in pairs(pendingToggles) do
-      -- micMuted is nil until known; compare truthiness, like the buttons do.
       if (value[field] == true) ~= pending.from then
         pendingToggles[field] = nil
       end
+    end
+    if value.connected == true then
+      startingObsSince = nil
     end
     snap = value
     render()

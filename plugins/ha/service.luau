@@ -9,53 +9,76 @@
 
 local shared = require("./shared.luau")
 local layoutFile = require("./layout.luau")
+
 local generation = 0
 local statusRequestActive = false
+local statusRequestSince = 0
+local STATUS_TIMEOUT_MS = 45000
+local MAX_HISTORY_BODY_BYTES = 512 * 1024
 
--- Secrets are read from disk through a short per-path cache. Every request
--- used to re-read the server and token files, and a synchronous readFile on a
--- busy disk (seen on a loaded laptop) stalled the callback past Noctalia's CPU
--- budget. They only change when sops-nix rotates them, so a minute is plenty;
--- failures are never cached.
+-- Secrets are read asynchronously via readFileAsync through a short per-path
+-- cache so a busy disk never stalls the plugin VM past Noctalia's CPU budget.
 local SECRET_TTL_MS = 60000
 local secretCache = {}
 
-local function readSecret(setting)
+local function readSecretAsync(setting, callback)
   local path = shared.trim(noctalia.getConfig(setting))
-  if path == "" then return nil, "not configured" end
+  if path == "" then
+    callback(nil, "not configured")
+    return
+  end
   local cached = secretCache[path]
   local now = noctalia.nowMs()
   if cached ~= nil and now - cached.at < SECRET_TTL_MS then
-    return cached.value
+    callback(cached.value, nil)
+    return
   end
-  local content, err = noctalia.readFile(path)
-  local value = content and shared.trim(content) or ""
-  if value == "" then
-    secretCache[path] = nil
-    return nil, err or "empty or unreadable"
+  local queued = noctalia.readFileAsync(path, function(content, err)
+    local value = content and shared.trim(content) or ""
+    if value == "" then
+      secretCache[path] = nil
+      callback(nil, err or "empty or unreadable")
+      return
+    end
+    secretCache[path] = { value = value, at = noctalia.nowMs() }
+    callback(value, nil)
+  end)
+  if not queued then
+    callback(nil, "secret read queue full")
   end
-  secretCache[path] = { value = value, at = now }
-  return value
 end
 
-local function credentials()
-  local server, serverErr = readSecret("server_file")
-  local token, tokenErr = readSecret("token_file")
-  if not server or not token then
-    return nil, nil, "Home Assistant " .. (serverErr or tokenErr or "credentials are unavailable")
+local function withCredentials(callback)
+  local server, serverErr = nil, nil
+  local token, tokenErr = nil, nil
+  local pending = 2
+  local function done()
+    pending -= 1
+    if pending > 0 then return end
+    if not server or not token then
+      callback(nil, nil, "Home Assistant " .. (serverErr or tokenErr or "credentials are unavailable"))
+      return
+    end
+    callback((server:gsub("/+$", "")), token, nil)
   end
-  return (server:gsub("/+$", "")), token, nil
+  readSecretAsync("server_file", function(value, err)
+    server, serverErr = value, err
+    done()
+  end)
+  readSecretAsync("token_file", function(value, err)
+    token, tokenErr = value, err
+    done()
+  end)
 end
 
 local function haRequest(server, token, body, callback)
-  local started = noctalia.http({
+  return noctalia.http({
     url = server .. "/api/template",
     method = "POST",
     headers = { "Authorization: Bearer " .. token, "Content-Type: application/json" },
     body = noctalia.json.encode({ template = body }),
     allow_insecure_tls = noctalia.getConfig("allow_insecure_tls") == true,
   }, callback)
-  return started
 end
 
 -- ── Layout persistence ───────────────────────────────────────────────────────
@@ -84,13 +107,7 @@ local barTargetEntity = nil
 local barActions = {}
 local automations = {}
 local currentRows = {}
-local entityCacheRows = {}
-local entityCacheScanRows = nil
-local entityCacheOffset = 0
-local entityCacheGeneration = 0
-local entityCacheRequestActive = false
-local entityCacheComplete = false
-local entityCacheRefreshAt = 0
+local layoutLoadGeneration = 0
 local entitySearchGeneration = 0
 local activeDetailsEntityId = nil
 local cameraImagePaths = {}
@@ -104,12 +121,52 @@ local historyRequestGeneration = 0
 local lastHistoryEntityId = nil
 local lastHistoryFetchedAt = 0
 local fetchDetails
-local cacheEntityPage
 local intervalMs
+
 -- A details page is deliberately more eager than the normal bar refresh:
 -- controls should settle visibly within a couple of seconds after a service
 -- call, while the regular interval remains relaxed when no details page is open.
 local DETAILS_REFRESH_INTERVAL_MS = 2000
+
+-- Consolidated status snapshot: published in one noctalia.state.set call so
+-- bar.luau and panel.luau wake once per refresh instead of seven times.
+local currentStatus = {
+  entities = {},
+  bar_items = {},
+  hidden = {},
+  section_visibility = {},
+  error = "",
+  refreshing = false,
+  refreshed_at = nil,
+}
+
+local function publishStatus(patch)
+  if type(patch) == "table" then
+    if patch.entities ~= nil then currentStatus.entities = patch.entities end
+    if patch.bar_items ~= nil then currentStatus.bar_items = patch.bar_items end
+    if patch.hidden ~= nil then currentStatus.hidden = patch.hidden end
+    if patch.section_visibility ~= nil then currentStatus.section_visibility = patch.section_visibility end
+    if patch.error ~= nil then currentStatus.error = patch.error end
+    if patch.refreshing ~= nil then currentStatus.refreshing = patch.refreshing end
+    if patch.refreshed_at ~= nil then currentStatus.refreshed_at = patch.refreshed_at end
+  end
+  noctalia.state.set("ha.status", {
+    entities = currentStatus.entities,
+    bar_items = currentStatus.bar_items,
+    hidden = currentStatus.hidden,
+    section_visibility = currentStatus.section_visibility,
+    error = currentStatus.error,
+    refreshing = currentStatus.refreshing,
+    refreshed_at = currentStatus.refreshed_at,
+  })
+end
+
+local function publishError(message)
+  publishStatus({
+    error = message,
+    refreshing = false,
+  })
+end
 
 local function xdgPath(variable, fallback)
   local value = noctalia.getenv(variable)
@@ -131,27 +188,40 @@ local function statePath()
 end
 
 local function emptyLayout()
-  return { entities = {}, sections = {}, labels = {}, icons = {}, entity_remotes = {}, panel_controls = {}, domain_controls = {}, state_attributes = {}, state_templates = {}, favorite_positions = {}, bar_items = {}, bar_icon = nil, bar_target = nil, bar_actions = {}, automations = {} }
+  return {
+    entities = {},
+    entity_conditions = {},
+    sections = {},
+    labels = {},
+    icons = {},
+    entity_remotes = {},
+    panel_controls = {},
+    domain_controls = {},
+    state_attributes = {},
+    state_templates = {},
+    favorite_positions = {},
+    bar_items = {},
+    bar_icon = nil,
+    bar_target = nil,
+    bar_actions = {},
+    automations = {},
+  }
 end
 
-local function readLayout(path)
-  local data = path and noctalia.readFile(path)
-  if not data or data == "" then return nil end
-  local parsed = layoutFile.parse(data)
-  return type(parsed) == "table" and parsed or nil
-end
-
+-- Single consolidated layout publish (replaces 10 individual state.set calls).
 local function publishLayout()
-  noctalia.state.set("ha.configured", configuredEntities)
-  noctalia.state.set("ha.sections", sections)
-  noctalia.state.set("ha.entity_remotes", entityRemotes)
-  noctalia.state.set("ha.panel_controls", panelControls)
-  noctalia.state.set("ha.domain_controls", domainControls)
-  noctalia.state.set("ha.favorite_positions", favoritePositions)
-  noctalia.state.set("ha.bar_target", barTargetEntity)
-  noctalia.state.set("ha.bar_actions", barActions)
-  noctalia.state.set("ha.bar_config", layoutBarItems)
-  noctalia.state.set("ha.bar_icon", layoutBarIcon)
+  noctalia.state.set("ha.layout", {
+    configured = configuredEntities,
+    sections = sections,
+    entity_remotes = entityRemotes,
+    panel_controls = panelControls,
+    domain_controls = domainControls,
+    favorite_positions = favoritePositions,
+    bar_target = barTargetEntity,
+    bar_actions = barActions,
+    bar_config = layoutBarItems,
+    bar_icon = layoutBarIcon,
+  })
 end
 
 local function applyLayout(layout)
@@ -207,6 +277,45 @@ local function saveLayout()
   return true
 end
 
+local function readLayoutAsync(path, callback)
+  if not path or path == "" then
+    callback(nil)
+    return
+  end
+  local queued = noctalia.readFileAsync(path, function(data, _err)
+    if type(data) ~= "string" or data == "" then
+      callback(nil)
+      return
+    end
+    local parsed = layoutFile.parse(data)
+    callback(type(parsed) == "table" and parsed or nil)
+  end)
+  if not queued then
+    callback(nil)
+  end
+end
+
+local function loadLayoutAsync(onDone)
+  layoutLoadGeneration += 1
+  local loadGen = layoutLoadGeneration
+  -- State wins over config. This is intentional: it mirrors Noctalia's own
+  -- runtime overrides and means declarative changes take effect after the
+  -- state overlay is removed.
+  readLayoutAsync(statePath(), function(stateLayout)
+    if loadGen ~= layoutLoadGeneration then return end
+    if stateLayout then
+      applyLayout(stateLayout)
+      if onDone then onDone() end
+      return
+    end
+    readLayoutAsync(configPath(), function(configLayout)
+      if loadGen ~= layoutLoadGeneration then return end
+      applyLayout(configLayout or emptyLayout())
+      if onDone then onDone() end
+    end)
+  end)
+end
+
 local function hasEntity(entityId)
   for _, id in ipairs(configuredEntities) do
     if id == entityId then return true end
@@ -223,6 +332,12 @@ local function conditionEntityIds()
   end
   for _, section in ipairs(sections) do
     local condition = section.when
+    if type(condition) == "table" and type(condition.entity) == "string" then
+      ids[condition.entity] = true
+    end
+  end
+  for _, item in ipairs(layoutBarItems) do
+    local condition = item.conditions
     if type(condition) == "table" and type(condition.entity) == "string" then
       ids[condition.entity] = true
     end
@@ -345,46 +460,24 @@ local function notifyAutomationTransitions(previousRows, nextRows)
           title = replaceAutomationTokens(title, matchingTransition.entity_id, matchingTransition.from, matchingTransition.to)
           local message = data.message or (matchingTransition.entity_id .. " changed to " .. matchingTransition.to)
           message = replaceAutomationTokens(message, matchingTransition.entity_id, matchingTransition.from, matchingTransition.to)
-          noctalia.notify(title, message)
+          noctalia.notify(title, message, {
+            actions = {
+              { id = "open_entity", label = "Open in Home Assistant" },
+            },
+            onAction = "onAutomationNotificationAction",
+            context = matchingTransition.entity_id,
+          })
         end
       end
     end
   end
 end
 
-local function loadLayout()
-  -- State wins over config. This is intentional: it mirrors Noctalia's own
-  -- runtime overrides and means declarative changes take effect after the
-  -- state overlay is removed.
-  local layout = readLayout(statePath()) or readLayout(configPath())
-  if layout then
-    applyLayout(layout)
-    return
-  end
-  applyLayout(emptyLayout())
-end
-
 -- ── Status refresh (the bar + "My entities" panel view) ────────────────────
--- One /api/template call naming exactly the configured entities, however few
--- or many that is -- never the full states table. Tab/newline delimited
--- rather than JSON: it sidesteps depending on Jinja's `tojson` filter (flaky
--- across HA versions/configs) and needs no per-field escaping beyond
--- flattening the delimiters themselves, same trick pozzoo/hassio's own
--- (working) id-list template used.
 local function quoteJinja(value)
   return "'" .. tostring(value):gsub("\\", "\\\\"):gsub("'", "\\'") .. "'"
 end
 
--- brightness (light, 0-255), percentage (fan, 0-100), oscillating (fan),
--- current_position (cover, 0-100), icon, supported features, media-player metadata,
--- color capabilities and last_changed
--- (for duration-based conditions) ride along on every status query so the
--- panel can draw sliders, transport controls and a richer subtitle without a
--- second request per entity.
--- brightness/percentage are only ever present on an entity that is
--- currently on and does support them, which is exactly the condition
--- panel.luau's brightnessSlider()/fanSlider() gate on; current_position is
--- independent of on/off (a cover reports it whatever state it's in).
 local function statusTemplate(ids)
   local quoted = {}
   for _, id in ipairs(ids) do
@@ -397,10 +490,6 @@ local function statusTemplate(ids)
     local displayTemplate = stateTemplates[id]
     local displayExpression
     if displayTemplate and displayTemplate ~= "" then
-      -- Accept the familiar HA `{{ expression }}` form, while also allowing
-      -- the expression body by itself. This deliberately supports expression
-      -- templates, not block statements, so the result can stay one bounded
-      -- tab-delimited field in the combined response.
       local expression = displayTemplate:match("^%s*{{(.-)}}%s*$") or displayTemplate
       displayExpression = "(" .. expression .. ")"
     else
@@ -431,13 +520,6 @@ local function statusTemplate(ids)
   return "{% for id in " .. list .. " %}" .. table.concat(rows) .. "{% endfor %}"
 end
 
--- Home Assistant strips trailing whitespace off the *end of the whole
--- response*, not per line -- verified live: of two entities in one request,
--- only the last one (whose trailing brightness/percentage/position fields
--- are all empty, the common case) loses its trailing tabs entirely. A fixed
--- tab-count match() fails outright on that shortened last line, silently
--- dropping that entity from every refresh. Split field-by-field instead and
--- pad any missing trailing fields with "" so a short line still parses.
 local function splitFields(line, count)
   local fields = {}
   local start = 1
@@ -495,121 +577,142 @@ local function parseStatusResponse(body)
   return rows
 end
 
-local function publishError(message)
-  noctalia.state.set("ha.error", message)
-  noctalia.state.set("ha.refreshing", false)
-end
-
 local function refresh()
-  local server, token, err = credentials()
-  if err then
-    publishError(err)
-    return
-  end
-  if cacheEntityPage then cacheEntityPage(false) end
-  if #queryIds() == 0 then
-    noctalia.state.set("ha.entities", {})
-    noctalia.state.set("ha.bar_items", {})
-    noctalia.state.set("ha.hidden", {})
-    noctalia.state.set("ha.section_visibility", {})
-    noctalia.state.set("ha.error", "")
-    noctalia.state.set("ha.refreshing", false)
+  local nowMs = noctalia.nowMs()
+  if statusRequestActive and nowMs - statusRequestSince < STATUS_TIMEOUT_MS then
     return
   end
 
-  -- The normal refresh interval is also 30 seconds, which is the HTTP
-  -- client's request timeout. Do not start a second status request while the
-  -- previous one is still pending: otherwise the next refresh increments
-  -- `generation` just before a timed-out request's callback runs, causing
-  -- that callback to be discarded as stale and leaving the panel at
-  -- "Connecting…" forever.
-  if statusRequestActive then return end
+  local ids = queryIds()
+  if #ids == 0 then
+    statusRequestActive = false
+    statusRequestSince = 0
+    publishStatus({
+      entities = {},
+      bar_items = {},
+      hidden = {},
+      section_visibility = {},
+      error = "",
+      refreshing = false,
+      refreshed_at = os.time(),
+    })
+    return
+  end
 
   generation += 1
   local myGeneration = generation
   statusRequestActive = true
-  noctalia.state.set("ha.refreshing", true)
+  statusRequestSince = nowMs
 
-  local started = haRequest(server, token, statusTemplate(queryIds()), function(response)
-    statusRequestActive = false
+  withCredentials(function(server, token, err)
     if myGeneration ~= generation then return end
-    noctalia.state.set("ha.refreshing", false)
-    if not response.ok or response.status ~= 200 then
-      publishError("Home Assistant status query failed (HTTP " .. tostring(response.status) .. ")")
+    if err or not server or not token then
+      statusRequestActive = false
+      statusRequestSince = 0
+      publishError(err or "Home Assistant credentials are unavailable")
       return
     end
-    local allRows = parseStatusResponse(response.body)
-    local byId = {}
-    for _, row in ipairs(allRows) do byId[row.entity_id] = row end
-    notifyAutomationTransitions(currentRows, byId)
-    currentRows = byId
 
-    local sectionVisibility = {}
-    local sectionHiddenEntities = {}
-    for index, section in ipairs(sections) do
-      sectionVisibility[index] = conditionMatches(section.when, byId)
-      if not sectionVisibility[index] then
-        for _, entityId in ipairs(section.entities or {}) do
-          sectionHiddenEntities[entityId] = true
+    local currentIds = queryIds()
+    if #currentIds == 0 then
+      statusRequestActive = false
+      statusRequestSince = 0
+      publishStatus({
+        entities = {},
+        bar_items = {},
+        hidden = {},
+        section_visibility = {},
+        error = "",
+        refreshing = false,
+        refreshed_at = os.time(),
+      })
+      return
+    end
+
+    local started = haRequest(server, token, statusTemplate(currentIds), function(response)
+      if myGeneration ~= generation then return end
+      statusRequestActive = false
+      statusRequestSince = 0
+      if not response.ok or response.status ~= 200 then
+        publishError("Home Assistant status query failed (HTTP " .. tostring(response.status) .. ")")
+        return
+      end
+      local allRows = parseStatusResponse(response.body)
+      local byId = {}
+      for _, row in ipairs(allRows) do byId[row.entity_id] = row end
+      notifyAutomationTransitions(currentRows, byId)
+      currentRows = byId
+
+      local sectionVisibility = {}
+      local sectionHiddenEntities = {}
+      for index, section in ipairs(sections) do
+        sectionVisibility[index] = conditionMatches(section.when, byId)
+        if not sectionVisibility[index] then
+          for _, entityId in ipairs(section.entities or {}) do
+            sectionHiddenEntities[entityId] = true
+          end
         end
       end
-    end
 
-    local visibleRows = {}
-    local hidden = {}
-    for _, entityId in ipairs(configuredEntities) do
-      local row = byId[entityId]
-      local visible = conditionMatches(entityConditions[entityId], byId) and not sectionHiddenEntities[entityId]
-      if row and visible then
-        local override = labels[entityId]
-        if override and override ~= "" then row.name = override end
-        local icon = icons[entityId]
-        if icon and icon ~= "" then row.icon = icon end
-        visibleRows[#visibleRows + 1] = row
-      elseif not visible then
-        hidden[entityId] = true
+      local visibleRows = {}
+      local hidden = {}
+      for _, entityId in ipairs(configuredEntities) do
+        local row = byId[entityId]
+        local visible = conditionMatches(entityConditions[entityId], byId) and not sectionHiddenEntities[entityId]
+        if row and visible then
+          local override = labels[entityId]
+          if override and override ~= "" then row.name = override end
+          local icon = icons[entityId]
+          if icon and icon ~= "" then row.icon = icon end
+          visibleRows[#visibleRows + 1] = row
+        elseif not visible then
+          hidden[entityId] = true
+        end
       end
-    end
 
-    noctalia.state.set("ha.entities", visibleRows)
-    local barRows = {}
-    for _, item in ipairs(layoutBarItems) do
-      local row = byId[item.entity_id]
-      if row then
-        barRows[#barRows + 1] = {
-          entity_id = item.entity_id,
-          state = row.state,
-          display_state = row.display_state,
-          name = row.name,
-          icon = item.icon or row.icon,
-          widget = item.widget or "text",
-          total_state = item.total_entity_id and byId[item.total_entity_id] and byId[item.total_entity_id].state or nil,
-          total_unit = item.total_unit or (item.total_entity_id and byId[item.total_entity_id] and byId[item.total_entity_id].unit_of_measurement or nil),
-          total_entity_id = item.total_entity_id,
-          state_format = item.state_format,
-          color = item.color,
-          position = item.position or "top_right",
-          visible = conditionMatches(item.conditions or entityConditions[item.entity_id], byId),
-        }
+      local barRows = {}
+      for _, item in ipairs(layoutBarItems) do
+        local row = byId[item.entity_id]
+        if row then
+          barRows[#barRows + 1] = {
+            entity_id = item.entity_id,
+            state = row.state,
+            display_state = row.display_state,
+            name = row.name,
+            icon = item.icon or row.icon,
+            widget = item.widget or "text",
+            total_state = item.total_entity_id and byId[item.total_entity_id] and byId[item.total_entity_id].state or nil,
+            total_unit = item.total_unit or (item.total_entity_id and byId[item.total_entity_id] and byId[item.total_entity_id].unit_of_measurement or nil),
+            total_entity_id = item.total_entity_id,
+            state_format = item.state_format,
+            color = item.color,
+            position = item.position or "top_right",
+            visible = conditionMatches(item.conditions, byId),
+          }
+        end
       end
+
+      publishStatus({
+        entities = visibleRows,
+        bar_items = barRows,
+        hidden = hidden,
+        section_visibility = sectionVisibility,
+        error = "",
+        refreshing = false,
+        refreshed_at = os.time(),
+      })
+    end)
+    if not started then
+      statusRequestActive = false
+      statusRequestSince = 0
+      publishError("Could not start Home Assistant status query")
     end
-    noctalia.state.set("ha.bar_items", barRows)
-    noctalia.state.set("ha.hidden", hidden)
-    noctalia.state.set("ha.section_visibility", sectionVisibility)
-    noctalia.state.set("ha.error", "")
-    noctalia.state.set("ha.refreshed_at", os.time())
   end)
-  if not started then
-    statusRequestActive = false
-    publishError("Could not start Home Assistant status query")
-  end
 end
 
 local function renameEntity(entityId, label)
   if type(entityId) ~= "string" or entityId == "" then return end
   label = shared.trim(label)
-  -- Empty clears the override rather than storing a blank label, so the
-  -- entity falls back to Home Assistant's own friendly_name again.
   labels[entityId] = label ~= "" and label or nil
   saveLayout()
   refresh()
@@ -619,31 +722,32 @@ end
 
 local function callService(domain, service, entityId, extraData)
   if type(entityId) ~= "string" or entityId == "" then return end
-  local server, token, err = credentials()
-  if err then
-    publishError(err)
-    return
-  end
-  local payload = { entity_id = entityId }
-  if type(extraData) == "table" then
-    for k, v in pairs(extraData) do payload[k] = v end
-  end
-  local started = noctalia.http({
-    url = server .. "/api/services/" .. domain .. "/" .. service,
-    method = "POST",
-    headers = { "Authorization: Bearer " .. token, "Content-Type: application/json" },
-    body = noctalia.json.encode(payload),
-    allow_insecure_tls = noctalia.getConfig("allow_insecure_tls") == true,
-  }, function(response)
-    if not response.ok then
-      publishError(domain .. "." .. service .. " failed for " .. entityId .. " (HTTP " .. tostring(response.status) .. ")")
+  withCredentials(function(server, token, err)
+    if err or not server or not token then
+      publishError(err or "Home Assistant credentials are unavailable")
+      return
     end
-    refresh()
-    if activeDetailsEntityId then fetchDetails(activeDetailsEntityId) end
+    local payload = { entity_id = entityId }
+    if type(extraData) == "table" then
+      for k, v in pairs(extraData) do payload[k] = v end
+    end
+    local started = noctalia.http({
+      url = server .. "/api/services/" .. domain .. "/" .. service,
+      method = "POST",
+      headers = { "Authorization: Bearer " .. token, "Content-Type: application/json" },
+      body = noctalia.json.encode(payload),
+      allow_insecure_tls = noctalia.getConfig("allow_insecure_tls") == true,
+    }, function(response)
+      if not response.ok then
+        publishError(domain .. "." .. service .. " failed for " .. entityId .. " (HTTP " .. tostring(response.status) .. ")")
+      end
+      refresh()
+      if activeDetailsEntityId then fetchDetails(activeDetailsEntityId) end
+    end)
+    if not started then
+      publishError("Could not start " .. domain .. "." .. service .. " request for " .. entityId)
+    end
   end)
-  if not started then
-    publishError("Could not start " .. domain .. "." .. service .. " request for " .. entityId)
-  end
 end
 
 local function toggleEntity(entityId)
@@ -656,90 +760,95 @@ local function urlPathPart(value)
   end)
 end
 
--- The runtime only takes a command *line*, so the URL has to be shell-quoted
--- by hand. gio, not xdg-open: with XDG_CURRENT_DESKTOP=KDE (set for Qt
--- theming under niri) but no KDE session, xdg-open takes the kfmclient path
--- and no-ops with exit 0; gio resolves the x-scheme-handler/http default
--- directly. Ported from pschmitt/ha-ai-usage's service.luau, which solved
--- this same problem for its own "open in Home Assistant" button.
 local function shq(value)
   local quoted = tostring(value or ""):gsub("'", "'\\''")
   return "'" .. quoted .. "'"
 end
 
 local function openDashboard()
-  local server, serverErr = readSecret("server_file")
-  if not server then
-    publishError("Home Assistant " .. (serverErr or "credentials are unavailable"))
-    return
-  end
-  local path = shared.trim(noctalia.getConfig("panel_dashboard_path"))
-  if path == "" then path = "/" end
-  if path:sub(1, 1) ~= "/" then path = "/" .. path end
-  local url = shq(server:gsub("/+$", "") .. path)
-  noctalia.runAsync("gio open " .. url .. " || xdg-open " .. url, function(result)
-    if result.exitCode ~= 0 then
-      noctalia.log("ha: open dashboard failed: " .. shared.trim(result.stderr))
+  readSecretAsync("server_file", function(server, serverErr)
+    if not server then
+      publishError("Home Assistant " .. (serverErr or "credentials are unavailable"))
+      return
     end
-  end, 10000)
+    local path = shared.trim(noctalia.getConfig("panel_dashboard_path"))
+    if path == "" then path = "/" end
+    if path:sub(1, 1) ~= "/" then path = "/" .. path end
+    local url = shq(server:gsub("/+$", "") .. path)
+    noctalia.runAsync("gio open " .. url .. " || xdg-open " .. url, function(result)
+      if result.exitCode ~= 0 then
+        noctalia.log("ha: open dashboard failed: " .. shared.trim(result.stderr))
+      end
+    end, 10000)
+  end)
 end
 
 local function openEntityInHomeAssistant(entityId)
   if type(entityId) ~= "string" or entityId == "" then return end
-  local server, serverErr = readSecret("server_file")
-  if not server then
-    publishError("Home Assistant " .. (serverErr or "credentials are unavailable"))
-    return
-  end
-  local url = server:gsub("/+$", "") .. "/?more-info-entity-id=" .. urlPathPart(entityId)
-  noctalia.runAsync("gio open " .. shq(url) .. " || xdg-open " .. shq(url), function(result)
-    if result.exitCode ~= 0 then
-      noctalia.log("ha: open entity failed: " .. shared.trim(result.stderr))
+  readSecretAsync("server_file", function(server, serverErr)
+    if not server then
+      publishError("Home Assistant " .. (serverErr or "credentials are unavailable"))
+      return
     end
-  end, 10000)
+    local url = server:gsub("/+$", "") .. "/?more-info-entity-id=" .. urlPathPart(entityId)
+    noctalia.runAsync("gio open " .. shq(url) .. " || xdg-open " .. shq(url), function(result)
+      if result.exitCode ~= 0 then
+        noctalia.log("ha: open entity failed: " .. shared.trim(result.stderr))
+      end
+    end, 10000)
+  end)
 end
 
+function onAutomationNotificationAction(id, entityId)
+  if id == "open_entity" and type(entityId) == "string" and entityId ~= "" then
+    openEntityInHomeAssistant(entityId)
+  end
+end
+
+-- Read the token file inside the child shell and feed it to `curl --config -`
+-- over stdin so the Bearer token never appears in any process's /proc/pid/cmdline,
+-- and pipe the MJPEG stream to VLC or mpv on stdin.
 local function openCameraStream(entityId)
   if shared.domainOf(entityId) ~= "camera" then return end
-  local server, token, err = credentials()
-  if err then
-    publishError(err)
+  local tokenPath = shared.trim(noctalia.getConfig("token_file"))
+  if tokenPath == "" then
+    publishError("Home Assistant token file is not configured")
     return
   end
+  local expandedTokenPath = noctalia.expandPath(tokenPath)
+  readSecretAsync("server_file", function(server, serverErr)
+    if not server then
+      publishError("Home Assistant " .. (serverErr or "credentials are unavailable"))
+      return
+    end
+    if not noctalia.commandExists("curl") then
+      noctalia.notifyError("Camera stream", "Install curl alongside VLC or mpv to stream cameras")
+      return
+    end
 
-  local encodedEntityId = tostring(entityId):gsub("([^%w%._%-])", function(character)
-    return string.format("%%%02X", string.byte(character))
+    local encodedEntityId = urlPathPart(entityId)
+    local url = server:gsub("/+$", "") .. "/api/camera_proxy_stream/" .. encodedEntityId
+    local insecureFlag = noctalia.getConfig("allow_insecure_tls") == true and " --insecure" or ""
+    local curlCmd = "token=$(tr -d '\\r\\n' < " .. shq(expandedTokenPath) .. "); "
+      .. "printf 'header = \"Authorization: Bearer %s\"\\n' \"$token\" | "
+      .. "curl --config - --fail --silent --show-error --no-buffer --location" .. insecureFlag .. " " .. shq(url)
+
+    if noctalia.commandExists("vlc") then
+      local started = noctalia.runAsync(curlCmd .. " | vlc --demux=mjpeg -")
+      if not started then noctalia.notifyError("Camera stream", "Could not start VLC") end
+      return
+    end
+
+    if noctalia.commandExists("mpv") then
+      local started = noctalia.runAsync(
+        curlCmd .. " | mpv --force-window=yes --cache=no --demuxer=lavf --demuxer-lavf-format=mpjpeg -"
+      )
+      if not started then noctalia.notifyError("Camera stream", "Could not start mpv") end
+      return
+    end
+
+    noctalia.notifyError("Camera stream", "Install VLC or mpv (with curl) to view camera streams")
   end)
-  local url = server:gsub("/+$", "") .. "/api/camera_proxy_stream/" .. encodedEntityId
-  local header = "Authorization: Bearer " .. token
-  -- VLC handles HA's multipart MJPEG response as a sequence of frames. Keep
-  -- this path first: mpv's current libavformat integration can display the
-  -- first JPEG part and then wait forever on this particular live response.
-  if noctalia.commandExists("vlc") and noctalia.commandExists("curl") then
-    local command = "curl --fail --silent --show-error --no-buffer --location --header " .. shq(header) .. " " .. shq(url) .. " | vlc --demux=mjpeg -"
-    local started = noctalia.runAsync(command)
-    if not started then noctalia.notifyError("Camera stream", "Could not start VLC") end
-    return
-  end
-
-  if noctalia.commandExists("mpv") then
-    -- HA exposes this endpoint as multipart/x-mixed-replace. Force mpv to
-    -- use its MJPEG demuxer and disable caching for installations without
-    -- VLC. Some mpv/FFmpeg combinations still only render the first part.
-    local started = noctalia.runAsync({
-      "mpv",
-      "--force-window=yes",
-      "--cache=no",
-      "--demuxer=lavf",
-      "--demuxer-lavf-format=mpjpeg",
-      "--http-header-fields=" .. header,
-      url,
-    })
-    if not started then noctalia.notifyError("Camera stream", "Could not start mpv") end
-    return
-  end
-
-  noctalia.notifyError("Camera stream", "Install mpv or VLC (and curl for the VLC fallback)")
 end
 
 local COVER_SERVICES = { open = "open_cover", close = "close_cover", stop = "stop_cover" }
@@ -750,8 +859,6 @@ local function coverCommand(entityId, command)
   callService("cover", service, entityId)
 end
 
--- brightness arrives as 0-255 (Home Assistant's own scale for light.turn_on)
--- so the panel's 0-100% slider converts before sending it here.
 local function setBrightness(entityId, brightness)
   local value = math.floor((tonumber(brightness) or 0) + 0.5)
   callService("light", "turn_on", entityId, { brightness = math.max(0, math.min(255, value)) })
@@ -821,10 +928,6 @@ local function mediaCommand(entityId, command, value)
   if service then callService("media_player", service, entityId) end
 end
 
--- Bar control actions use short aliases for the common domain-aware actions;
--- a literal `domain.service` value is also accepted as an override. The
--- latter deliberately carries no extra service data, keeping the layout
--- syntax small while still allowing any Home Assistant service to be used.
 local function barService(entityId, action)
   if type(entityId) ~= "string" or entityId == "" or type(action) ~= "string" then return end
   local domain = shared.domainOf(entityId)
@@ -852,8 +955,6 @@ local function barService(entityId, action)
   end
 end
 
--- Panel control overrides use the same literal `domain.service` form as bar
--- overrides, but may also carry a small JSON object as service data.
 local function panelService(entityId, serviceName, data)
   if type(entityId) ~= "string" or entityId == "" or type(serviceName) ~= "string" then return end
   local serviceDomain, service = serviceName:match("^([%w_]+)%.([%w_]+)$")
@@ -901,24 +1002,14 @@ local function removeEntity(entityId)
     end
     section.entities = kept
   end
-  if labels[entityId] ~= nil then
-    labels[entityId] = nil
-  end
-  if icons[entityId] ~= nil then
-    icons[entityId] = nil
-  end
-  if stateAttributes[entityId] ~= nil then
-    stateAttributes[entityId] = nil
-  end
-  if stateTemplates[entityId] ~= nil then
-    stateTemplates[entityId] = nil
-  end
-  if entityRemotes[entityId] ~= nil then
-    entityRemotes[entityId] = nil
-  end
-  if favoritePositions[entityId] ~= nil then
-    favoritePositions[entityId] = nil
-  end
+  labels[entityId] = nil
+  icons[entityId] = nil
+  stateAttributes[entityId] = nil
+  stateTemplates[entityId] = nil
+  entityRemotes[entityId] = nil
+  favoritePositions[entityId] = nil
+  panelControls[entityId] = nil
+  entityConditions[entityId] = nil
   if barTargetEntity == entityId then
     barTargetEntity = nil
     barActions = {}
@@ -957,9 +1048,6 @@ local function reorderEntity(entityId, direction)
   if sectionIndex > 0 then
     changed = reorderList(sections[sectionIndex].entities, entityId, direction)
   else
-    -- configuredEntities also contains section members, so exchange only
-    -- with the neighbouring section-less entity. This keeps section order
-    -- independent from the top-level selection list.
     local positions = {}
     for index, id in ipairs(configuredEntities) do
       if sectionIndexOf(id) == 0 then positions[#positions + 1] = index end
@@ -1027,9 +1115,6 @@ local function dropEntity(entityId, targetSection, beforeEntity)
   targetSection = tonumber(targetSection) or 0
   if type(entityId) ~= "string" or entityId == "" or targetSection < 0 or targetSection > #sections then return end
 
-  -- The panel sends an insertion target rather than a numeric position. That
-  -- keeps a drop correct when hidden/conditional rows are interspersed and
-  -- also handles moving across sections without index adjustment.
   for _, section in ipairs(sections) do removeAll(section.entities, entityId) end
   if targetSection > 0 then
     insertBeforeOrAppend(sections[targetSection].entities, entityId, beforeEntity)
@@ -1081,12 +1166,7 @@ local function dropSection(fromIndex, targetIndex)
   refresh()
 end
 
--- ── Browse (paginated, optionally domain- and area-scoped) ──────────────────
--- `domain` only ever reaches this function as one of shared.BROWSABLE_DOMAINS
--- (the panel only offers those as chips) or "all"/nil, and is checked against
--- that same list again here before being spliced into the template as
--- `states.<domain>` -- belt and braces against a hand-edited settings.toml or
--- a future caller passing something unexpected through.
+-- ── Browse & live search ─────────────────────────────────────────────────────
 local function browseSource(domain)
   if type(domain) == "string" and shared.isKnownDomain(domain) then
     return "states." .. domain
@@ -1096,34 +1176,32 @@ end
 
 local function pageSize()
   local n = tonumber(shared.config("browser_page_size", 200)) or 200
-  -- Kept in step with plugin.toml's browser_page_size max (250): Noctalia
-  -- silently drops a ui node's children past 256, and each result row is one.
   return math.max(50, math.min(250, n))
 end
 
--- Search is intentionally a separate, bounded live query. The cache scan is
--- useful for instant results after it has completed, but a freshly started
--- plugin should not make a user wait for thousands of sorted entities before
--- finding one near the end of that list.
+-- Single-pass live search: scopes to `states.<domain>` when a known domain
+-- prefix is typed, avoids sorting all 7000+ entities, and collects actionable
+-- matches ahead of passive sensors up to `limit`.
 local function entitySearchTemplate(query)
   local normalized = shared.trim(query):lower()
   local domain, remainder = normalized:match("^([%w_]+)%.(.*)$")
   if not domain then remainder = normalized end
+  local scoped = domain and shared.isKnownDomain(domain)
+  local source = scoped and ("states." .. domain) or "states"
   local needle = quoteJinja(remainder)
-  local domainFilterStart = domain and ("{% if eid.startswith(" .. quoteJinja(domain .. ".") .. ") -%}") or ""
-  local domainFilterEnd = domain and "{% endif -%}" or ""
-  local limit = pageSize()
-  return "{% set ns = namespace(count=0) -%}"
+  local domainFilterStart = (domain and not scoped) and ("{% if eid.startswith(" .. quoteJinja(domain .. ".") .. ") -%}") or ""
+  local domainFilterEnd = (domain and not scoped) and "{% endif -%}" or ""
+  local limit = tostring(pageSize())
+  return "{% set ns = namespace(act=[], other=[]) -%}"
     .. "{% set needle = " .. needle .. " -%}"
     .. "{% set terms = needle.replace('.', ' ').replace('_', ' ').replace('-', ' ').split() -%}"
     .. "{% set actionable_domains = ['automation','button','climate','cover','fan','input_boolean','input_button','light','lock','media_player','scene','script','switch','vacuum'] -%}"
-    .. "{% for phase in [0, 1] -%}"
-    .. "{% for s in (states | sort(attribute='entity_id') | list) -%}"
-    .. "{% set name = (s.name or s.entity_id) | string -%}"
+    .. "{% for s in " .. source .. " -%}"
     .. "{% set eid = s.entity_id | lower -%}"
-    .. "{% set actionable = eid.split('.')[0] in actionable_domains -%}"
-    .. "{% if (phase == 0 and actionable) or (phase == 1 and not actionable) -%}"
     .. domainFilterStart
+    .. "{% set actionable = eid.split('.')[0] in actionable_domains -%}"
+    .. "{% if (actionable and (ns.act | length) < " .. limit .. ") or ((not actionable) and ((ns.act | length) + (ns.other | length)) < " .. limit .. ") -%}"
+    .. "{% set name = (s.name or s.entity_id) | string -%}"
     .. "{% set name_lower = name | lower -%}"
     .. "{% set haystack = eid ~ ' ' ~ eid.replace('.', ' ').replace('_', ' ') ~ ' ' ~ name_lower ~ ' ' ~ (s.state | string | lower) -%}"
     .. "{% set match = namespace(ok=true) -%}"
@@ -1132,17 +1210,16 @@ local function entitySearchTemplate(query)
     .. "{% set match.ok = false -%}"
     .. "{% endif -%}"
     .. "{% endfor -%}"
-    .. "{% if ((terms | length > 0 and match.ok) or needle in eid or needle in name_lower) and ns.count < " .. tostring(limit) .. " -%}"
-    .. "{{ s.entity_id }}\t{{ s.state }}\t{{ name | replace('\\t',' ') | replace('\\n',' ') }}\t{{ state_attr(s.entity_id,'current_position') or '' }}\t{{ (state_attr(s.entity_id,'unit_of_measurement') or '') | string | replace('\\t',' ') | replace('\\n',' ') }}\n"
-    .. "{% set ns.count = ns.count + 1 -%}"
+    .. "{% if (terms | length == 0) or match.ok or (needle in eid) or (needle in name_lower) -%}"
+    .. "{% set row = s.entity_id ~ '\t' ~ s.state ~ '\t' ~ (name | replace('\t',' ') | replace('\n',' ')) ~ '\t' ~ (state_attr(s.entity_id,'current_position') or '') ~ '\t' ~ ((state_attr(s.entity_id,'unit_of_measurement') or '') | string | replace('\t',' ') | replace('\n',' ')) -%}"
+    .. "{% if actionable -%}{% set ns.act = ns.act + [row] -%}{% else -%}{% set ns.other = ns.other + [row] -%}{% endif -%}"
+    .. "{% endif -%}"
     .. "{% endif -%}"
     .. domainFilterEnd
-    .. "{% endif -%}"
     .. "{% endfor -%}"
-    .. "{% endfor -%}"
+    .. "{{ (ns.act + ns.other)[:" .. limit .. "] | join('\n') }}"
 end
 
--- One tab-separated `<group>\t<entity_id>\t<name>` line per related entity.
 local function relatedRowsLine(group, idExpr)
   return group .. "\t{{ " .. idExpr .. " }}\t{{ (state_attr(" .. idExpr .. ",'friendly_name') or " .. idExpr
     .. ") | replace('\\t',' ') | replace('\\n',' ') }}\n"
@@ -1174,15 +1251,12 @@ local function parseRelatedRows(body, rows, seen)
   end
 end
 
--- Automations, scripts, scenes and groups referencing an entity are only
--- exposed by Home Assistant's websocket `search/related` command, which
--- Noctalia's HTTP client cannot reach, so search-related.py (stdlib-only
--- Python) runs it. It reads the configured server/token files itself rather
--- than taking the token as an argument. A missing python3 or a failed search
--- only drops those groups; same-device entities still come from the template.
 local function searchRelated(entityId, callback)
   local pluginDir = noctalia.pluginDir()
-  if not pluginDir then return callback({}) end
+  if not pluginDir then
+    callback({})
+    return
+  end
   local argv = {
     pluginDir .. "/search-related.py",
     shared.trim(noctalia.getConfig("server_file")),
@@ -1202,7 +1276,9 @@ local function searchRelated(entityId, callback)
     end
     callback(rows)
   end, 15000)
-  if not started then callback({}) end
+  if not started then
+    callback({})
+  end
 end
 
 local function fetchRelatedEntities(server, token, entityId)
@@ -1252,7 +1328,8 @@ local function fetchRelatedEntities(server, token, entityId)
     if not current() then return end
     if #found == 0 then
       usedByRows = {}
-      return publish()
+      publish()
+      return
     end
     local namesStarted = haRequest(server, token, relatedNamesTemplate(found), function(response)
       if not current() then return end
@@ -1273,15 +1350,6 @@ local function fetchRelatedEntities(server, token, entityId)
   end)
 end
 
--- Areas come from Home Assistant's own area registry (see listAreas() below),
--- not a fixed whitelist like domains -- quoteJinja() is what keeps an area id
--- from breaking out of the template if it ever contained something odd.
---
--- area_entities() returns plain entity_id strings, not State objects, so
--- this branch looks up each one's name via state_attr() instead of the
--- `states`/`states.<domain>` branch's s.name -- the two sources don't share
--- a common item shape, hence the two different for-loop bodies below rather
--- than one shared template for both.
 local function browseTemplate(domain, area, offset, limit)
   local slice = "[" .. offset .. ":" .. (offset + limit) .. "]"
   if type(area) == "string" and area ~= "" and area ~= "all" then
@@ -1299,125 +1367,6 @@ local function browseTemplate(domain, area, offset, limit)
     .. "{% endfor %}"
 end
 
--- Keep a bounded cache of Home Assistant's state-backed entity list for the
--- main panel search. This deliberately uses the same paginated template as
--- the Add entity browser instead of `/api/states`: the latter is an
--- unbounded, multi-megabyte response on a large Home Assistant instance and
--- can exceed both HA's template limit and Noctalia's callback CPU budget.
-local function publishEntityCacheScanStart()
-  noctalia.state.set("ha.entity_cache_scan", {
-    generation = entityCacheGeneration,
-    reset = true,
-  })
-end
-
-local function publishEntityCachePage(rows, source, complete)
-  noctalia.state.set("ha.entity_cache_page", {
-    generation = entityCacheGeneration,
-    rows = rows or {},
-    source = source,
-    complete = complete == true,
-  })
-end
-
-local function cacheRows(rows)
-  local cached = {}
-  for _, row in ipairs(rows or {}) do
-    if type(row) == "table" and type(row.entity_id) == "string" and row.entity_id ~= "" then
-      cached[row.entity_id] = {
-        entity_id = row.entity_id,
-        name = type(row.name) == "string" and row.name ~= "" and row.name or row.entity_id,
-      }
-    end
-  end
-  return cached
-end
-
-local function mergeEntityCache(rows)
-  local cached = cacheRows(rows)
-  for entityId, row in pairs(cached) do entityCacheRows[entityId] = row end
-  if entityCacheScanRows then
-    for entityId, row in pairs(cached) do entityCacheScanRows[entityId] = row end
-  end
-end
-
-cacheEntityPage = function(reset)
-  if entityCacheRequestActive then return end
-  if entityCacheComplete then
-    if os.time() < entityCacheRefreshAt then return end
-    reset = true
-  end
-  if reset then
-    entityCacheGeneration += 1
-    entityCacheOffset = 0
-    entityCacheScanRows = {}
-    entityCacheComplete = false
-    entityCacheRefreshAt = 0
-    publishEntityCacheScanStart()
-  end
-  if not entityCacheScanRows then
-    entityCacheScanRows = {}
-    publishEntityCacheScanStart()
-  end
-
-  local server, token, err = credentials()
-  if err then
-    noctalia.state.set("ha.entity_cache_loading", false)
-    noctalia.state.set("ha.entity_cache_error", err)
-    entityCacheRefreshAt = os.time() + 60
-    return
-  end
-
-  local pageOffset = entityCacheOffset
-  local pageLimit = pageSize()
-  local myGeneration = entityCacheGeneration
-  entityCacheRequestActive = true
-  noctalia.state.set("ha.entity_cache_loading", true)
-  noctalia.state.set("ha.entity_cache_error", "")
-
-  local started = haRequest(server, token, browseTemplate("all", "all", pageOffset, pageLimit), function(response)
-    if myGeneration ~= entityCacheGeneration then return end
-    entityCacheRequestActive = false
-    if not response.ok or response.status ~= 200 then
-      noctalia.state.set("ha.entity_cache_loading", false)
-      noctalia.state.set("ha.entity_cache_error", "Could not cache Home Assistant entities (HTTP " .. tostring(response.status) .. ")")
-      entityCacheRefreshAt = os.time() + 60
-      return
-    end
-
-    local rows = {}
-    for line in tostring(response.body or ""):gmatch("[^\n]+") do
-      local id, name = line:match("^([^\t]*)\t(.*)$")
-      if id and id ~= "" then
-        rows[#rows + 1] = { entity_id = id, name = (name ~= "" and name or id) }
-      end
-    end
-    local cached = cacheRows(rows)
-    for entityId, row in pairs(cached) do entityCacheScanRows[entityId] = row end
-
-    local maxBackgroundCache = 250
-    if #rows >= pageLimit and entityCacheOffset + pageLimit < maxBackgroundCache then
-      publishEntityCachePage(rows, "scan", false)
-      entityCacheOffset += pageLimit
-      cacheEntityPage(false)
-    else
-      entityCacheComplete = true
-      entityCacheRows = entityCacheScanRows
-      entityCacheScanRows = nil
-      publishEntityCachePage(rows, "scan", true)
-      entityCacheRefreshAt = os.time() + 30 * 60
-      noctalia.state.set("ha.entity_cache_loading", false)
-      noctalia.state.set("ha.entity_cache_updated_at", os.time())
-    end
-  end)
-  if not started then
-    entityCacheRequestActive = false
-    noctalia.state.set("ha.entity_cache_loading", false)
-    noctalia.state.set("ha.entity_cache_error", "Could not start Home Assistant entity cache request")
-    entityCacheRefreshAt = os.time() + 60
-  end
-end
-
 local function searchEntities(query)
   entitySearchGeneration += 1
   local myGeneration = entitySearchGeneration
@@ -1429,114 +1378,128 @@ local function searchEntities(query)
     return
   end
 
-  local server, token, err = credentials()
-  if err then
-    noctalia.state.set("ha.entity_search_loading", false)
-    noctalia.state.set("ha.entity_search_error", err)
-    return
-  end
-
   noctalia.state.set("ha.entity_search_loading", true)
   noctalia.state.set("ha.entity_search_error", "")
-  local started = haRequest(server, token, entitySearchTemplate(query), function(response)
+
+  withCredentials(function(server, token, err)
     if myGeneration ~= entitySearchGeneration then return end
-    if not response.ok or response.status ~= 200 then
+    if err or not server or not token then
       noctalia.state.set("ha.entity_search_loading", false)
-      noctalia.state.set("ha.entity_search_error", "Live Home Assistant search failed (HTTP " .. tostring(response.status) .. ")")
+      noctalia.state.set("ha.entity_search_error", err or "Home Assistant credentials are unavailable")
       return
     end
-
-    local rows = {}
-    for line in tostring(response.body or ""):gmatch("[^\n]+") do
-      local f = splitFields(line, 5)
-      local id = f[1]
-      if id and id ~= "" then
-        rows[#rows + 1] = {
-          entity_id = id,
-          state = f[2],
-          name = (f[3] ~= "" and f[3] or id),
-          position = f[4] ~= "" and tonumber(f[4]) or nil,
-          unit_of_measurement = f[5] ~= "" and f[5] or nil,
-        }
+    local started = haRequest(server, token, entitySearchTemplate(query), function(response)
+      if myGeneration ~= entitySearchGeneration then return end
+      if not response.ok or response.status ~= 200 then
+        noctalia.state.set("ha.entity_search_loading", false)
+        noctalia.state.set("ha.entity_search_error", "Live Home Assistant search failed (HTTP " .. tostring(response.status) .. ")")
+        return
       end
+
+      local rows = {}
+      for line in tostring(response.body or ""):gmatch("[^\n]+") do
+        local f = splitFields(line, 5)
+        local id = f[1]
+        if id and id ~= "" then
+          rows[#rows + 1] = {
+            entity_id = id,
+            state = f[2],
+            name = (f[3] ~= "" and f[3] or id),
+            position = f[4] ~= "" and tonumber(f[4]) or nil,
+            unit_of_measurement = f[5] ~= "" and f[5] or nil,
+          }
+        end
+      end
+      noctalia.state.set("ha.entity_search_result", { generation = myGeneration, query = query, rows = rows })
+      noctalia.state.set("ha.entity_search_loading", false)
+    end)
+    if not started then
+      noctalia.state.set("ha.entity_search_loading", false)
+      noctalia.state.set("ha.entity_search_error", "Could not start live Home Assistant search")
     end
-    mergeEntityCache(rows)
-    noctalia.state.set("ha.entity_search_result", { generation = myGeneration, query = query, rows = rows })
-    noctalia.state.set("ha.entity_search_loading", false)
   end)
-  if not started then
-    noctalia.state.set("ha.entity_search_loading", false)
-    noctalia.state.set("ha.entity_search_error", "Could not start live Home Assistant search")
-  end
 end
 
 local function browse(domain, area, offset)
-  local server, token, err = credentials()
-  if err then
-    noctalia.state.set("ha.browse_error", err)
-    return
-  end
   offset = tonumber(offset) or 0
   local limit = pageSize()
-
-  local started = haRequest(server, token, browseTemplate(domain, area, offset, limit), function(response)
-    if not response.ok or response.status ~= 200 then
-      noctalia.state.set("ha.browse_error", "Browse failed (HTTP " .. tostring(response.status) .. ")")
+  withCredentials(function(server, token, err)
+    if err or not server or not token then
+      noctalia.state.set("ha.browse_error", err or "Home Assistant credentials are unavailable")
       return
     end
-    local rows = {}
-    for line in tostring(response.body or ""):gmatch("[^\n]+") do
-      local id, name = line:match("^([^\t]*)\t(.*)$")
-      if id and id ~= "" then
-        rows[#rows + 1] = { entity_id = id, name = (name ~= "" and name or id) }
+    local started = haRequest(server, token, browseTemplate(domain, area, offset, limit), function(response)
+      if not response.ok or response.status ~= 200 then
+        noctalia.state.set("ha.browse_error", "Browse failed (HTTP " .. tostring(response.status) .. ")")
+        return
       end
+      local rows = {}
+      for line in tostring(response.body or ""):gmatch("[^\n]+") do
+        local id, name = line:match("^([^\t]*)\t(.*)$")
+        if id and id ~= "" then
+          rows[#rows + 1] = { entity_id = id, name = (name ~= "" and name or id) }
+        end
+      end
+      noctalia.state.set("ha.browse_error", "")
+      noctalia.state.set("ha.browse_result", {
+        domain = domain or "all",
+        area = area or "all",
+        offset = offset,
+        limit = limit,
+        rows = rows,
+        more = #rows >= limit,
+      })
+    end)
+    if not started then
+      noctalia.state.set("ha.browse_error", "Could not start browse request")
     end
-    mergeEntityCache(rows)
-    publishEntityCachePage(rows, "browse", false)
-    noctalia.state.set("ha.browse_error", "")
-    noctalia.state.set("ha.browse_result", {
-      domain = domain or "all",
-      area = area or "all",
-      offset = offset,
-      limit = limit,
-      rows = rows,
-      -- A full page suggests there may be more; a short page means we hit
-      -- the end. Good enough for "Load more" without a separate count call.
-      more = #rows >= limit,
-    })
   end)
-  if not started then
-    noctalia.state.set("ha.browse_error", "Could not start browse request")
-  end
 end
 
--- Home Assistant's own area registry, via the areas()/area_name() template
--- functions -- typically a couple dozen entries at most (verified: 10 on
--- this instance), so unlike everything else in this file, this one request
--- is never paginated.
 local function listAreas()
-  local server, token, err = credentials()
-  if err then
-    noctalia.state.set("ha.browse_error", err)
-    return
-  end
-  local template = "{% for a in areas() %}{{ a }}\t{{ area_name(a) | replace('\\t',' ') | replace('\\n',' ') }}\n{% endfor %}"
-  local started = haRequest(server, token, template, function(response)
-    if not response.ok or response.status ~= 200 then
-      noctalia.state.set("ha.browse_error", "Could not list areas (HTTP " .. tostring(response.status) .. ")")
+  withCredentials(function(server, token, err)
+    if err or not server or not token then
+      noctalia.state.set("ha.browse_error", err or "Home Assistant credentials are unavailable")
       return
     end
-    local rows = {}
-    for line in tostring(response.body or ""):gmatch("[^\n]+") do
-      local id, name = line:match("^([^\t]*)\t(.*)$")
-      if id and id ~= "" then
-        rows[#rows + 1] = { id = id, name = (name ~= "" and name or id) }
+    local template = "{% for a in areas() %}{{ a }}\t{{ area_name(a) | replace('\\t',' ') | replace('\\n',' ') }}\n{% endfor %}"
+    local started = haRequest(server, token, template, function(response)
+      if not response.ok or response.status ~= 200 then
+        noctalia.state.set("ha.browse_error", "Could not list areas (HTTP " .. tostring(response.status) .. ")")
+        return
+      end
+      local rows = {}
+      for line in tostring(response.body or ""):gmatch("[^\n]+") do
+        local id, name = line:match("^([^\t]*)\t(.*)$")
+        if id and id ~= "" then
+          rows[#rows + 1] = { id = id, name = (name ~= "" and name or id) }
+        end
+      end
+      noctalia.state.set("ha.areas", rows)
+    end)
+    if not started then
+      noctalia.state.set("ha.browse_error", "Could not start area list request")
+    end
+  end)
+end
+
+local function cleanupCameraImages(sweepDataDir)
+  for entityId, path in pairs(cameraImagePaths) do
+    if type(path) == "string" and path ~= "" then
+      noctalia.removeFile(path)
+    end
+    cameraImagePaths[entityId] = nil
+  end
+  if sweepDataDir then
+    local dataDir = noctalia.pluginDataDir()
+    if dataDir then
+      local entries = noctalia.listDir(dataDir)
+      for _, name in ipairs(entries or {}) do
+        if type(name) == "string" and name:match("^camera%-.*%.jpg$") then
+          noctalia.removeFile(dataDir .. "/" .. name)
+        end
       end
     end
-    noctalia.state.set("ha.areas", rows)
-  end)
-  if not started then
-    noctalia.state.set("ha.browse_error", "Could not start area list request")
   end
 end
 
@@ -1565,8 +1528,10 @@ local function downloadCameraImage(server, entityId, parsed)
 
   local requestId = (cameraRequestGeneration[entityId] or 0) + 1
   cameraRequestGeneration[entityId] = requestId
-  local started = noctalia.download(url, destination, function(ok)
+
+  local function onComplete(ok)
     if not ok then
+      noctalia.removeFile(destination)
       noctalia.log("ha: camera preview download failed for " .. entityId)
       return
     end
@@ -1583,7 +1548,22 @@ local function downloadCameraImage(server, entityId, parsed)
       noctalia.state.set("ha.details", current)
     end
     if previous and previous ~= destination then noctalia.removeFile(previous) end
-  end)
+  end
+
+  if noctalia.getConfig("allow_insecure_tls") == true then
+    local started = noctalia.runAsync({
+      "curl", "--fail", "--silent", "--show-error", "--location", "--insecure",
+      "--output", destination, url,
+    }, function(result)
+      onComplete(result.exitCode == 0)
+    end, 15000)
+    if not started then
+      noctalia.log("ha: could not start insecure camera preview download for " .. entityId)
+    end
+    return
+  end
+
+  local started = noctalia.download(url, destination, onComplete)
   if not started then
     noctalia.log("ha: could not start camera preview download for " .. entityId)
   end
@@ -1628,11 +1608,6 @@ local function fetchLogbook(server, token, entityId)
       noctalia.state.set("ha.logbook_error", "Home Assistant returned invalid activity data")
       return
     end
-    -- HA returns the oldest entry first. The raw logbook also contains
-    -- repeated rows for attribute updates and service calls. Keep only rows
-    -- carrying a state and collapse consecutive duplicates so the timeline
-    -- represents actual state transitions (for example, recording ->
-    -- unavailable), not every underlying logbook event.
     local transitions = {}
     local previousState = nil
     local previousActor = nil
@@ -1672,24 +1647,10 @@ local function historyStartTimestamp(nowSec)
   return os.date("!%Y-%m-%dT%H:%M:%S+00:00", nowSec - 24 * 60 * 60)
 end
 
-local function parseIsoTimestamp(ts)
-  if type(ts) ~= "string" then return nil end
-  local y, m, d, hr, min, sec = ts:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)")
-  if not y then return nil end
-  return os.time({
-    year = tonumber(y) or 1970,
-    month = tonumber(m) or 1,
-    day = tonumber(d) or 1,
-    hour = tonumber(hr) or 0,
-    min = tonumber(min) or 0,
-    sec = tonumber(sec) or 0,
-  })
-end
-
 local function processHistory(rawList, startIso, endIso, nowEpoch)
   if type(rawList) ~= "table" or #rawList == 0 then return nil end
-  local tStart = parseIsoTimestamp(startIso)
-  local tEnd = parseIsoTimestamp(endIso)
+  local tStart = shared.parseIsoTimestamp(startIso)
+  local tEnd = shared.parseIsoTimestamp(endIso)
   if not tStart or not tEnd or tEnd <= tStart then return nil end
   local duration = tEnd - tStart
 
@@ -1703,7 +1664,7 @@ local function processHistory(rawList, startIso, endIso, nowEpoch)
       local val = tonumber(item.state)
       if val ~= nil then
         local tsStr = item.last_changed or item.last_updated
-        local t = parseIsoTimestamp(tsStr)
+        local t = shared.parseIsoTimestamp(tsStr)
         if t ~= nil then
           clean[#clean + 1] = { time = t, val = val }
           if minVal == nil or val < minVal then minVal = val end
@@ -1774,7 +1735,7 @@ local function fetchHistory(server, token, entityId, unit)
   local endIso = os.date("!%Y-%m-%dT%H:%M:%S+00:00", nowEpoch)
   local url = server .. "/api/history/period/" .. urlPathPart(startIso)
     .. "?filter_entity_id=" .. urlPathPart(entityId)
-    .. "&minimal_response=1&no_attributes=1&significant_changes_only=0"
+    .. "&minimal_response=1&no_attributes=1&significant_changes_only=1"
 
   noctalia.state.set("ha.history_loading", true)
   noctalia.state.set("ha.history_error", "")
@@ -1791,7 +1752,12 @@ local function fetchHistory(server, token, entityId, unit)
       noctalia.state.set("ha.history_error", "Could not load history (HTTP " .. tostring(response.status) .. ")")
       return
     end
-    local raw = noctalia.json.decode(response.body or "")
+    local body = response.body or ""
+    if #body > MAX_HISTORY_BODY_BYTES then
+      noctalia.state.set("ha.history_error", "History response too large to render")
+      return
+    end
+    local raw = noctalia.json.decode(body)
     if type(raw) ~= "table" then
       noctalia.state.set("ha.history_error", "Home Assistant returned invalid history data")
       return
@@ -1816,55 +1782,58 @@ end
 
 fetchDetails = function(entityId)
   if type(entityId) ~= "string" or entityId == "" then return end
-  local server, token, err = credentials()
-  if err then
-    noctalia.state.set("ha.details_error", err)
-    return
-  end
   detailsRequestGeneration += 1
   local requestId = detailsRequestGeneration
   noctalia.state.set("ha.details_error", "")
-  local started = noctalia.http({
-    url = server .. "/api/states/" .. urlPathPart(entityId),
-    method = "GET",
-    headers = { "Authorization: Bearer " .. token, "Content-Type: application/json" },
-    allow_insecure_tls = noctalia.getConfig("allow_insecure_tls") == true,
-  }, function(response)
+
+  withCredentials(function(server, token, err)
     if activeDetailsEntityId ~= entityId or requestId ~= detailsRequestGeneration then return end
-    if not response.ok or response.status ~= 200 then
-      noctalia.state.set("ha.details_error", "Could not load details (HTTP " .. tostring(response.status) .. ")")
+    if err or not server or not token then
+      noctalia.state.set("ha.details_error", err or "Home Assistant credentials are unavailable")
       return
     end
-    local parsed = noctalia.json.decode(response.body or "")
-    if type(parsed) ~= "table" then
-      noctalia.state.set("ha.details_error", "Home Assistant returned invalid entity details")
-      return
-    end
-    parsed.camera_image = cameraImagePaths[entityId]
-    noctalia.state.set("ha.details", parsed)
-    downloadCameraImage(server, entityId, parsed)
-    local now = os.time()
-    if lastLogbookEntityId ~= entityId or now - lastLogbookFetchedAt >= 15 then
-      lastLogbookEntityId = entityId
-      lastLogbookFetchedAt = now
-      fetchLogbook(server, token, entityId)
-    end
-    local isNumeric = shared.isNumericEntity(parsed)
-    if isNumeric then
-      local unit = (type(parsed.attributes) == "table" and parsed.attributes.unit_of_measurement) or ""
-      if lastHistoryEntityId ~= entityId or now - lastHistoryFetchedAt >= 30 then
-        lastHistoryEntityId = entityId
-        lastHistoryFetchedAt = now
-        fetchHistory(server, token, entityId, unit)
+    local started = noctalia.http({
+      url = server .. "/api/states/" .. urlPathPart(entityId),
+      method = "GET",
+      headers = { "Authorization: Bearer " .. token, "Content-Type: application/json" },
+      allow_insecure_tls = noctalia.getConfig("allow_insecure_tls") == true,
+    }, function(response)
+      if activeDetailsEntityId ~= entityId or requestId ~= detailsRequestGeneration then return end
+      if not response.ok or response.status ~= 200 then
+        noctalia.state.set("ha.details_error", "Could not load details (HTTP " .. tostring(response.status) .. ")")
+        return
       end
-    else
-      noctalia.state.set("ha.history", { entity_id = entityId, available = false })
-      noctalia.state.set("ha.history_loading", false)
+      local parsed = noctalia.json.decode(response.body or "")
+      if type(parsed) ~= "table" then
+        noctalia.state.set("ha.details_error", "Home Assistant returned invalid entity details")
+        return
+      end
+      parsed.camera_image = cameraImagePaths[entityId]
+      noctalia.state.set("ha.details", parsed)
+      downloadCameraImage(server, entityId, parsed)
+      local now = os.time()
+      if lastLogbookEntityId ~= entityId or now - lastLogbookFetchedAt >= 15 then
+        lastLogbookEntityId = entityId
+        lastLogbookFetchedAt = now
+        fetchLogbook(server, token, entityId)
+      end
+      local isNumeric = shared.isNumericEntity(parsed)
+      if isNumeric then
+        local unit = (type(parsed.attributes) == "table" and parsed.attributes.unit_of_measurement) or ""
+        if lastHistoryEntityId ~= entityId or now - lastHistoryFetchedAt >= 30 then
+          lastHistoryEntityId = entityId
+          lastHistoryFetchedAt = now
+          fetchHistory(server, token, entityId, unit)
+        end
+      else
+        noctalia.state.set("ha.history", { entity_id = entityId, available = false })
+        noctalia.state.set("ha.history_loading", false)
+      end
+    end)
+    if not started then
+      noctalia.state.set("ha.details_error", "Could not start entity details request")
     end
   end)
-  if not started then
-    noctalia.state.set("ha.details_error", "Could not start entity details request")
-  end
 end
 
 -- ── Commands + lifecycle ─────────────────────────────────────────────────────
@@ -1937,14 +1906,22 @@ noctalia.state.watch("ha.command", function(command)
   elseif command.action == "list_areas" then
     listAreas()
   elseif command.action == "details" then
-    activeDetailsEntityId = command.entity_id
-    noctalia.state.set("ha.related_entities", { entity_id = command.entity_id, rows = {}, loading = true, error = "" })
-    local relatedServer, relatedToken, relatedError = credentials()
-    if relatedError then
-      noctalia.state.set("ha.related_entities", { entity_id = command.entity_id, rows = {}, loading = false, error = relatedError })
-    else
-      fetchRelatedEntities(relatedServer, relatedToken, command.entity_id)
-    end
+    local entityId = command.entity_id
+    activeDetailsEntityId = entityId
+    noctalia.state.set("ha.related_entities", { entity_id = entityId, rows = {}, loading = true, error = "" })
+    withCredentials(function(relatedServer, relatedToken, relatedError)
+      if activeDetailsEntityId ~= entityId then return end
+      if relatedError or not relatedServer or not relatedToken then
+        noctalia.state.set("ha.related_entities", {
+          entity_id = entityId,
+          rows = {},
+          loading = false,
+          error = relatedError or "Home Assistant credentials are unavailable",
+        })
+      else
+        fetchRelatedEntities(relatedServer, relatedToken, entityId)
+      end
+    end)
     lastLogbookEntityId = nil
     lastLogbookFetchedAt = 0
     lastHistoryEntityId = nil
@@ -1953,11 +1930,12 @@ noctalia.state.watch("ha.command", function(command)
     noctalia.state.set("ha.history_error", "")
     noctalia.state.set("ha.history_loading", true)
     noctalia.setUpdateInterval(DETAILS_REFRESH_INTERVAL_MS)
-    fetchDetails(command.entity_id)
+    fetchDetails(entityId)
   elseif command.action == "details_close" then
     activeDetailsEntityId = nil
     detailsRequestGeneration += 1
     relatedRequestGeneration += 1
+    cleanupCameraImages(false)
     noctalia.state.set("ha.related_entities", { entity_id = "", rows = {}, loading = false, error = "" })
     logbookRequestGeneration += 1
     historyRequestGeneration += 1
@@ -1985,15 +1963,32 @@ function update()
 end
 
 function onConfigChanged()
+  secretCache = {}
   noctalia.setUpdateInterval(activeDetailsEntityId and DETAILS_REFRESH_INTERVAL_MS or intervalMs())
-  loadLayout()
+  loadLayoutAsync(refresh)
+end
+
+function onSuspend()
+  generation += 1
+  statusRequestActive = false
+  statusRequestSince = 0
+end
+
+function onResume()
+  generation += 1
+  statusRequestActive = false
+  statusRequestSince = 0
   refresh()
+  if activeDetailsEntityId then fetchDetails(activeDetailsEntityId) end
+end
+
+function onExit(_signal, _reason)
+  cleanupCameraImages(true)
 end
 
 function onIpc(event)
   if event == "refresh" then refresh() end
 end
 
-loadLayout()
 noctalia.setUpdateInterval(intervalMs())
-refresh()
+loadLayoutAsync(refresh)

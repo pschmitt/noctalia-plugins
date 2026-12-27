@@ -1,7 +1,7 @@
 id = "pschmitt/obs-studio"
 name = "OBS Studio"
 version = "0.10.0"
-plugin_api = 42
+plugin_api = 63
 author = "pschmitt"
 license = "GPL-3.0-only"
 icon = "video"
@@ -305,6 +305,9 @@ entry = "service.luau"
 id = "bar"
 entry = "bar.luau"
 
+[widget.actions]
+middle = "none"
+
   [[widget.setting]]
   key = "bar_icon_size"
   type = "int"
@@ -333,5 +336,3 @@ placement = "attached"
 position = "auto"
 open_near_click = true
 dismiss_on_outside_click = true
-keyboard_focus = "exclusive"
-capture_keys = ["up", "down", "enter", "kp_enter"]

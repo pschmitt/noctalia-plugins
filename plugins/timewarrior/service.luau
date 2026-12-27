@@ -2,41 +2,52 @@
 -- Timewarrior poller — the headless [[service]] entry.
 --
 -- Calls the `timew` CLI directly and decodes its JSON export with Noctalia's
--- built-in JSON API. This keeps the plugin self-contained: it has no Nix
--- helper binaries and no jq dependency. Two snapshots are published:
--- "tw_status" (current tracking state, for bar.luau), "tw_summary"
--- (week/month/year totals + day breakdown, for panel.luau) and
--- "tw_intervals" (the breakdown window's intervals grouped by local date,
--- which is what the panel's editable rows are built from — for any day it
--- lists, not just today).
+-- built-in JSON API. Publishes one consolidated "tw_snapshot" table per
+-- refresh ({ status, summary, intervals }) so bar.luau and panel.luau run
+-- their watchers at most once per poll, and reuses the single breakdown export
+-- for today's status instead of running a duplicate `timew export :day`.
 --
--- It also owns starting and stopping tracking, and editing interval
--- boundaries: the panel's toggle button, the bar's middle click and the
--- panel's time fields only publish a command through "tw_cmd", and the outcome
--- comes back through "tw_action".
+-- Owns starting, stopping, syncing, and editing/deleting intervals via commands
+-- on "tw_cmd" and reports lifecycle status back on "tw_action".
 
 local function trim(s)
   return noctalia.string.trim(s or "")
 end
 
--- The breakdown window: `breakdown_days` days ending today. One export covers
--- it, and both the per-day totals and the per-day interval lists come out of
--- that one call.
 local function breakdownDays()
   return math.clamp(math.floor(tonumber(noctalia.getConfig("breakdown_days")) or 14), 2, 62)
 end
 
--- Only the calendar date is used, so the hour that a DST change adds or drops
--- to a 86400-second day cannot shift the window by more than the boundary day
--- itself — and `timew` is given "<date> - tomorrow", which is inclusive of
--- everything tracked today.
+-- Anchor to local noon so 23h/25h DST transition days never shift the window
+-- by a day.
+local function localNoonEpoch(daysOffset)
+  local t = os.date("*t")
+  return os.time({
+    year = t.year,
+    month = t.month,
+    day = t.day + (daysOffset or 0),
+    hour = 12,
+    min = 0,
+    sec = 0,
+  })
+end
+
 local function breakdownStartDate()
-  local now = math.floor(noctalia.nowMs() / 1000)
-  return noctalia.formatTime("%Y-%m-%d", now - (breakdownDays() - 1) * 86400)
+  return noctalia.formatTime("%Y-%m-%d", localNoonEpoch(-(breakdownDays() - 1)))
+end
+
+local function localDayStart(epoch)
+  local t = os.date("*t", epoch)
+  return os.time({ year = t.year, month = t.month, day = t.day, hour = 0, min = 0, sec = 0 })
+end
+
+local function nextLocalMidnight(epoch)
+  local t = os.date("*t", epoch)
+  return os.time({ year = t.year, month = t.month, day = t.day + 1, hour = 0, min = 0, sec = 0 })
 end
 
 local function pollMs()
-  return (tonumber(noctalia.getConfig("poll_interval")) or 60) * 1000
+  return math.clamp(math.floor(tonumber(noctalia.getConfig("poll_interval")) or 60), 2, 300) * 1000
 end
 
 local function databasePath()
@@ -49,13 +60,19 @@ end
 
 local COMMAND = "tw_cmd"
 local ACTION = "tw_action"
+local SNAPSHOT = "tw_snapshot"
 
-local summary = { week = "0:00", month = "0:00", year = "0:00", days = {} }
--- Mirrors the last published "tw_status", so a "toggle" command knows which
--- way to go without re-exporting.
+-- Last known good data, preserved on transient `timew` failures rather than
+-- wiping the bar and panel to 0:00.
+local lastStatus = { active = false, duration = "", today = "0:00", since = "", closed = 0 }
+local lastSummary = { week = "0:00", month = "0:00", year = "0:00", days = {} }
+local lastIntervals = {}
+
 local tracking = false
 local pending = nil
 local syncing = false
+local pollGeneration = 0
+local actionNonce = 0
 local runSync
 
 local function runTimew(args, callback, timeoutMs)
@@ -63,12 +80,23 @@ local function runTimew(args, callback, timeoutMs)
   for _, arg in ipairs(args) do
     table.insert(argv, arg)
   end
-  noctalia.runAsync(argv, callback, timeoutMs or 5000)
+  local started = noctalia.runAsync(argv, callback, timeoutMs or 5000)
+  if not started then
+    callback({ exitCode = -1, stdout = "", stderr = "could not start timew" })
+  end
+end
+
+local function runShellWithDb(command, callback, timeoutMs)
+  local argv = { "env", "TIMEWARRIORDB=" .. databasePath(), "/bin/sh", "-c", command }
+  local started = noctalia.runAsync(argv, callback, timeoutMs)
+  if not started then
+    callback({ exitCode = -1, stdout = "", stderr = "could not start command" })
+  end
 end
 
 -- Timewarrior timestamps are UTC in YYYYMMDDTHHMMSSZ form. Convert them to a
--- Unix timestamp without a shell/date dependency. The civil-date calculation
--- is Howard Hinnant's public-domain days-from-civil algorithm.
+-- Unix timestamp without a shell/date dependency (Howard Hinnant's civil-date
+-- algorithm).
 local function utcEpoch(timestamp)
   local year, month, day, hour, minute, second = timestamp:match("^(%d%d%d%d)(%d%d)(%d%d)T(%d%d)(%d%d)(%d%d)Z$")
   if not year then
@@ -102,29 +130,27 @@ local function formatDuration(seconds)
   return string.format("%d:%02d", math.floor(totalSeconds / 3600), math.floor(totalSeconds % 3600 / 60))
 end
 
+-- Returns nil on transient failure so callers keep the last known snapshot.
 local function parseExport(result)
   if result.exitCode ~= 0 then
     noctalia.log("timew export failed: " .. trim(result.stderr))
-    return {}
+    return nil
   end
   local decoded = noctalia.json.decode(result.stdout)
-  return type(decoded) == "table" and decoded or {}
+  if type(decoded) ~= "table" then
+    noctalia.log("timew export returned invalid JSON")
+    return nil
+  end
+  return decoded
 end
 
--- The week/month/year figures only need a total, and decoding a year of
--- `timew export` (65 KB of JSON at ~1400 tracked hours) inside a callback
--- exceeded Noctalia's per-callback CPU budget, killing the poll. `timew
--- summary` prints the grand total as its last line (H:MM:SS, hours unbounded)
--- and takes ~25 ms, so the total is read straight from that line. No data
--- prints a "No filtered data found" notice instead, which counts as zero.
+-- Returns nil on transient failure; "No filtered data found" exits 0 and maps
+-- cleanly to "0:00".
 local function summaryTotal(result)
   if result.exitCode ~= 0 then
     noctalia.log("timew summary failed: " .. trim(result.stderr))
-    return formatDuration(0)
+    return nil
   end
-  -- A year of summary is one block per day, hundreds of lines, so the last
-  -- line is found by scanning backwards from the end rather than walking (and
-  -- trimming) every line.
   local out = result.stdout or ""
   local lineEnd = #out
   while lineEnd > 0 and string.byte(out, lineEnd) <= 32 do
@@ -146,46 +172,82 @@ local function summaryTotal(result)
   return formatDuration(tonumber(hours) * 3600 + tonumber(minutes) * 60 + tonumber(seconds))
 end
 
-local function intervalDuration(interval, now)
-  local start = utcEpoch(interval.start or "")
-  if not start then
-    return 0
-  end
-  local finish = utcEpoch(interval["end"] or "") or now
-  return math.max(0, finish - start)
-end
+-- Splits each interval across local midnight boundaries so a midnight-spanning
+-- interval contributes only its post-midnight seconds to today (and its
+-- pre-midnight seconds to yesterday), keeping bar `today` and panel `Today`
+-- completely consistent.
+local function computeBreakdownAndStatus(intervals, now)
+  local todayDate = noctalia.formatTime("%Y-%m-%d", now)
+  local todayStart = localDayStart(now)
+  local tomorrowStart = nextLocalMidnight(now)
+  local startDateCutoff = breakdownStartDate()
 
-local function publishSummary()
-  noctalia.state.set("tw_summary", summary)
-end
-
--- Intervals in the shape the panel's editable rows need: raw boundary epochs
--- plus the `timew` id to address them by. Formatting is the panel's business
--- (it owns the interval_precision setting), so the snapshot stays
--- precision-agnostic and a setting change needs no re-poll. The open interval
--- carries no end, and is flagged rather than given a placeholder.
---
--- Grouped by local calendar date so the panel can show any day the breakdown
--- lists from one export — clicking a day needs no extra query, and the ids
--- stay valid for `timew modify` whichever day they came from.
-local function intervalsByDate(intervals, now)
+  local totals = {}
   local byDate = {}
+  local openInterval = nil
+  local openStartEpoch = nil
+  local closedToday = 0
+
   for _, interval in ipairs(intervals) do
     local start = utcEpoch(interval.start or "")
     if start then
-      local finish = utcEpoch(interval["end"] or "")
-      -- Group by the local date of the interval's start, matching how the
-      -- breakdown attributes its totals.
-      local date = noctalia.formatTime("%Y-%m-%d", start)
-      local rows = byDate[date] or {}
-      table.insert(rows, {
+      local finishEpoch = utcEpoch(interval["end"] or "")
+      local finish: number = if finishEpoch ~= nil then finishEpoch else now
+      if finish < start then
+        finish = start
+      end
+
+      -- Attribute duration to each local calendar day spanned by [start, finish].
+      if finish == start then
+        local date = noctalia.formatTime("%Y-%m-%d", start)
+        if date >= startDateCutoff then
+          local entry = totals[date] or { date = date, dow = noctalia.formatTime("%a", start), seconds = 0 }
+          totals[date] = entry
+        end
+      else
+        local cursor = start
+        while cursor < finish do
+          local nextMid = nextLocalMidnight(cursor)
+          local segEnd = math.min(finish, nextMid)
+          local date = noctalia.formatTime("%Y-%m-%d", cursor)
+          if date >= startDateCutoff then
+            local entry = totals[date] or { date = date, dow = noctalia.formatTime("%a", cursor), seconds = 0 }
+            entry.seconds += (segEnd - cursor)
+            totals[date] = entry
+          end
+          if nextMid <= cursor then
+            break
+          end
+          cursor = segEnd
+        end
+      end
+
+      if finishEpoch == nil then
+        openInterval = interval
+        openStartEpoch = start
+      elseif finishEpoch >= todayStart and finishEpoch < tomorrowStart then
+        closedToday += 1
+      end
+
+      local row = {
         id = tonumber(interval.id) or 0,
         startEpoch = start,
-        endEpoch = finish,
-        open = finish == nil,
-        duration = formatDuration((finish or now) - start),
-      })
-      byDate[date] = rows
+        endEpoch = finishEpoch,
+        open = finishEpoch == nil,
+        duration = formatDuration(finish - start),
+      }
+      local startDate = noctalia.formatTime("%Y-%m-%d", start)
+      local rows = byDate[startDate] or {}
+      table.insert(rows, row)
+      byDate[startDate] = rows
+
+      -- If an open interval started before midnight, also list it under today
+      -- so the panel's Today view shows the running session.
+      if finishEpoch == nil and startDate ~= todayDate then
+        local todayRows = byDate[todayDate] or {}
+        table.insert(todayRows, row)
+        byDate[todayDate] = todayRows
+      end
     end
   end
 
@@ -193,24 +255,6 @@ local function intervalsByDate(intervals, now)
     table.sort(rows, function(a, b)
       return a.startEpoch < b.startEpoch
     end)
-  end
-  return byDate
-end
-
-local function dayBreakdown(intervals)
-  local now = math.floor(noctalia.nowMs() / 1000)
-  local totals = {}
-  for _, interval in ipairs(intervals) do
-    local start = utcEpoch(interval.start or "")
-    if start then
-      -- Render in the user's configured local timezone rather than assigning
-      -- the UTC timestamp directly to a calendar day.
-      local date = noctalia.formatTime("%Y-%m-%d", start)
-      local weekday = noctalia.formatTime("%a", start)
-      local entry = totals[date] or { date = date, dow = weekday, seconds = 0 }
-      entry.seconds += intervalDuration(interval, now)
-      totals[date] = entry
-    end
   end
 
   local days = {}
@@ -221,114 +265,111 @@ local function dayBreakdown(intervals)
       duration = formatDuration(entry.seconds),
     })
   end
-  -- Newest first: with a two-week window, today matters more than the oldest
-  -- day in it, and the panel shows this list in a scroll area.
   table.sort(days, function(a, b)
     return a.date > b.date
   end)
-  return days
+
+  local todaySeconds = totals[todayDate] and totals[todayDate].seconds or 0
+  local isTracking = openInterval ~= nil
+  local status = {
+    active = isTracking,
+    duration = (isTracking and openStartEpoch ~= nil) and formatDuration(math.max(0, now - openStartEpoch)) or "",
+    today = formatDuration(todaySeconds),
+    since = (isTracking and openStartEpoch ~= nil) and noctalia.formatTime("%H:%M", openStartEpoch) or "",
+    closed = closedToday,
+  }
+
+  return status, days, byDate
 end
 
-local function refreshSummary(onIntervalsRefreshed)
-  -- Every state.set runs its watchers (bar, panel) synchronously inside the
-  -- callback that made it, and that time is charged to the callback's CPU
-  -- budget. Publishing after each of the four results used to run them four
-  -- times per refresh, which on a busy machine pushed callbacks over the
-  -- budget; the summary is published once, when the last result is in.
+-- Runs one breakdown export + three summary totals in parallel, guarded by a
+-- generation counter so overlapping refreshes never cross-contaminate, and
+-- publishes a single consolidated `tw_snapshot` when all four finish.
+local function poll(onIntervalsRefreshed)
+  pollGeneration += 1
+  local gen = pollGeneration
   local remaining = 4
-  local function partDone()
-    remaining -= 1
-    if remaining == 0 then
-      publishSummary()
-    end
-  end
 
-  -- One export for both things the breakdown window feeds: the per-day totals
-  -- and the per-day interval lists.
-  runTimew({ "export", breakdownStartDate(), "-", "tomorrow" }, function(r)
-    local intervals = parseExport(r)
-    summary.days = dayBreakdown(intervals)
-    noctalia.state.set("tw_intervals", intervalsByDate(intervals, math.floor(noctalia.nowMs() / 1000)))
+  local exportIntervals = nil
+  local weekTotal = nil
+  local monthTotal = nil
+  local yearTotal = nil
+
+  local function partDone()
+    if gen ~= pollGeneration then
+      return
+    end
+    remaining -= 1
+    if remaining > 0 then
+      return
+    end
+
+    local nextStatus = lastStatus
+    local nextIntervals = lastIntervals
+    local nextDays = lastSummary.days
+
+    if exportIntervals ~= nil then
+      local now = math.floor(noctalia.nowMs() / 1000)
+      nextStatus, nextDays, nextIntervals = computeBreakdownAndStatus(exportIntervals, now)
+    end
+
+    local nextSummary = {
+      week = weekTotal or lastSummary.week,
+      month = monthTotal or lastSummary.month,
+      year = yearTotal or lastSummary.year,
+      days = nextDays,
+    }
+
+    lastStatus = nextStatus
+    lastSummary = nextSummary
+    lastIntervals = nextIntervals
+    tracking = nextStatus.active == true
+
+    noctalia.state.set(SNAPSHOT, {
+      status = nextStatus,
+      summary = nextSummary,
+      intervals = nextIntervals,
+    })
+
     if onIntervalsRefreshed ~= nil then
       onIntervalsRefreshed()
     end
+  end
+
+  runTimew({ "export", breakdownStartDate(), "-", "tomorrow" }, function(r)
+    if gen ~= pollGeneration then
+      return
+    end
+    exportIntervals = parseExport(r)
     partDone()
   end)
 
-  -- The "Week" figure keeps its own :week summary rather than being summed out
-  -- of the window above: `timew` owns where the week starts.
   runTimew({ "summary", ":week" }, function(r)
-    summary.week = summaryTotal(r)
+    if gen ~= pollGeneration then
+      return
+    end
+    weekTotal = summaryTotal(r)
     partDone()
   end)
 
   runTimew({ "summary", ":month" }, function(r)
-    summary.month = summaryTotal(r)
+    if gen ~= pollGeneration then
+      return
+    end
+    monthTotal = summaryTotal(r)
     partDone()
   end)
 
   runTimew({ "summary", ":year" }, function(r)
-    summary.year = summaryTotal(r)
+    if gen ~= pollGeneration then
+      return
+    end
+    yearTotal = summaryTotal(r)
     partDone()
   end)
 end
 
-local function poll(onIntervalsRefreshed)
-  runTimew({ "export", ":day" }, function(r)
-    local intervals = parseExport(r)
-    local now = math.floor(noctalia.nowMs() / 1000)
-
-    -- Today's total goes out with the status, not the summary: the bar can be
-    -- set to show it, and it has to tick with the running interval rather than
-    -- with the wider week/month exports.
-    -- Closed intervals are counted alongside the total: the bar's clock-out
-    -- state is "the day's stints are done", which is a count of finished
-    -- intervals, not a duration. Counted here rather than in the bar because
-    -- the bar only ever sees this snapshot.
-    local today = 0
-    local open = nil
-    local closed = 0
-    for _, interval in ipairs(intervals) do
-      today += intervalDuration(interval, now)
-      if interval["end"] == nil then
-        open = interval
-      else
-        closed += 1
-      end
-    end
-
-    tracking = open ~= nil
-    local since = ""
-    if open ~= nil then
-      local startEpoch = utcEpoch(open.start or "")
-      if startEpoch ~= nil then
-        since = noctalia.formatTime("%H:%M", startEpoch)
-      end
-    end
-
-    noctalia.state.set("tw_status", {
-      active = tracking,
-      duration = open ~= nil and formatDuration(intervalDuration(open, now)) or "",
-      today = formatDuration(today),
-      since = since,
-      closed = closed,
-    })
-    refreshSummary(onIntervalsRefreshed)
-  end)
-end
-
--- ── Starting and stopping ─────────────────────────────────────────────────
---
--- What a start/stop actually runs is configurable. `timew start` / `timew stop`
--- is only the default: point start_command/stop_command at a wrapper (a shell
--- function, a script) and it can own the rest of the ritual — bring a VPN up,
--- dismiss a reminder, start a task in Taskwarrior, sync afterwards — while the
--- plugin keeps owning the widget, the panel and the polling.
---
--- runAsync's string form goes through /bin/sh -c, so a configured command is a
--- shell command line, not an argv array. It is run with the resolved
--- TIMEWARRIORDB exported, so a wrapper always talks to the database the widget
--- is displaying.
+-- ── Starting, stopping, syncing ───────────────────────────────────────────
 
 local function commandTimeoutMs()
   return (tonumber(noctalia.getConfig("command_timeout")) or 120) * 1000
@@ -339,8 +380,9 @@ local function configuredCommand(action)
 end
 
 local function publishAction(action, running, success, message)
+  actionNonce += 1
   noctalia.state.set(ACTION, {
-    n = noctalia.nowMs(),
+    n = `{noctalia.nowMs()}-{actionNonce}`,
     action = action,
     running = running,
     success = success,
@@ -348,9 +390,6 @@ local function publishAction(action, running, success, message)
   })
 end
 
--- Wrappers are chatty (sync progress, a closing `timew summary`), and the
--- panel has room for a line, not a transcript — so only the last non-empty
--- output line is surfaced, and only when the command failed.
 local function lastLine(text)
   local result = ""
   for line in trim(text):gmatch("[^\n]+") do
@@ -371,13 +410,11 @@ local FAILURE_TEXT = {
 }
 
 local function finishCommand(action, result)
-  if action == "start" or action == "stop" then
+  if action ~= "sync" then
     pending = nil
   end
   if result.exitCode == 0 then
     if (action == "modify" or action == "delete") and noctalia.getConfig("sync_after_changes") == true then
-      -- Refresh the local Timewarrior view before starting the potentially
-      -- slower remote sync, so edited times and deletions appear immediately.
       poll(function()
         if not runSync(true) then
           publishAction(action, false, true, "")
@@ -408,7 +445,7 @@ local function finishCommand(action, result)
 end
 
 local function runCommand(action)
-  if pending ~= nil then
+  if pending ~= nil or syncing then
     return
   end
   pending = action
@@ -422,22 +459,16 @@ local function runCommand(action)
   if custom == "" then
     runTimew({ action }, finish, commandTimeoutMs())
   else
-    noctalia.runAsync("TIMEWARRIORDB='" .. databasePath() .. "' " .. custom, finish, commandTimeoutMs())
+    runShellWithDb(custom, finish, commandTimeoutMs())
   end
 end
 
--- ── Sync ─────────────────────────────────────────────────────────────────
---
--- Whatever moves the data: `timewsync` by default, or a wrapper that syncs
--- Taskwarrior alongside it. Same shell/TIMEWARRIORDB/timeout treatment as the
--- start/stop hooks, and a poll afterwards, since a sync can bring intervals in
--- as well as out.
 local function syncEnabled()
   return noctalia.getConfig("sync_enabled") == true
 end
 
 runSync = function(automatic)
-  if syncing or (not automatic and not syncEnabled()) then
+  if syncing or pending ~= nil or (not automatic and not syncEnabled()) then
     return false
   end
   syncing = true
@@ -448,24 +479,15 @@ runSync = function(automatic)
     command = "timewsync"
   end
 
-  noctalia.runAsync("TIMEWARRIORDB='" .. databasePath() .. "' " .. command, function(result)
+  runShellWithDb(command, function(result)
     syncing = false
     finishCommand("sync", result)
   end, commandTimeoutMs())
   return true
 end
 
--- ── Editing today's boundaries ────────────────────────────────────────────
---
--- `timew modify start|end @<id> <time>` is the whole mechanism. Times are
--- accepted as HH:MM (or HH:MM:SS) and normalised here rather than in the
--- panel, so every entry point — panel field, IPC, a future launcher action —
--- gets the same validation. rc.confirmation=off keeps `timew` from waiting on
--- a prompt no one can answer from a bar panel.
---
--- Interval ids are positional (@1 is the newest), so they shift when an
--- interval is added. The panel re-renders from each poll, which keeps the
--- window where a stale id could be submitted down to one poll interval.
+-- ── Editing & deleting intervals ──────────────────────────────────────────
+
 local function normalizeTime(value)
   local hour, minute, second = value:match("^(%d%d?):(%d%d):(%d%d)$")
   if hour == nil then
@@ -482,7 +504,27 @@ local function normalizeTime(value)
   return string.format("%02d:%02d:%02d", h, m, sec)
 end
 
-local function modifyInterval(field, id, value)
+local function resolveBoundaryDate(intervalId, field, explicitDate)
+  if type(explicitDate) == "string" and explicitDate:match("^%d%d%d%d%-%d%d%-%d%d$") then
+    return explicitDate
+  end
+  for _, rows in pairs(lastIntervals) do
+    for _, row in ipairs(rows) do
+      if row.id == intervalId then
+        local epoch = field == "start" and row.startEpoch or row.endEpoch
+        if epoch ~= nil then
+          return noctalia.formatTime("%Y-%m-%d", epoch)
+        end
+      end
+    end
+  end
+  return noctalia.formatTime("%Y-%m-%d", math.floor(noctalia.nowMs() / 1000))
+end
+
+local function modifyInterval(field, id, value, boundaryDate)
+  if pending ~= nil or syncing then
+    return
+  end
   local intervalId = math.floor(tonumber(id) or 0)
   if field ~= "start" and field ~= "end" then
     return
@@ -498,55 +540,80 @@ local function modifyInterval(field, id, value)
     return
   end
 
+  local date = resolveBoundaryDate(intervalId, field, boundaryDate)
+  local timestamp = `{date}T{time}`
+  pending = "modify"
   publishAction("modify", true, nil, "")
-  runTimew({ "rc.confirmation=off", "modify", field, `@{intervalId}`, time }, function(result)
+  runTimew({ "rc.confirmation=off", "modify", field, `@{intervalId}`, timestamp }, function(result)
     finishCommand("modify", result)
   end, commandTimeoutMs())
 end
 
--- `timew delete @<id>` is destructive and irreversible, so the panel asks
--- first — this end only checks that it is being told about a real id.
--- rc.confirmation=off is the same reason as in modify: nobody can answer a
--- terminal prompt from a bar panel.
 local function deleteInterval(id)
+  if pending ~= nil or syncing then
+    return
+  end
   local intervalId = math.floor(tonumber(id) or 0)
   if intervalId < 1 then
     return
   end
 
+  pending = "delete"
   publishAction("delete", true, nil, "")
   runTimew({ "rc.confirmation=off", "delete", `@{intervalId}` }, function(result)
     finishCommand("delete", result)
   end, commandTimeoutMs())
 end
 
-local function dispatch(cmd)
+local function dispatch(cmd, showOsd)
   local action = cmd.action
   if action == "toggle" then
     action = tracking and "stop" or "start"
   end
   if action == "start" or action == "stop" then
+    if showOsd and pending == nil and not syncing then
+      if action == "start" then
+        noctalia.osd.show("player-play", "Timewarrior: starting")
+      else
+        noctalia.osd.show("player-stop", "Timewarrior: stopping", { inactive = true })
+      end
+    end
     runCommand(action)
   elseif action == "modify" then
-    modifyInterval(cmd.field, cmd.id, cmd.value)
+    modifyInterval(cmd.field, cmd.id, cmd.value, cmd.boundaryDate)
   elseif action == "delete" then
     deleteInterval(cmd.id)
   elseif action == "sync" then
-    runSync()
+    if showOsd and not syncing and pending == nil and syncEnabled() then
+      noctalia.osd.show("refresh", "Timewarrior: syncing")
+    end
+    runSync(false)
   end
 end
 
 noctalia.state.watch(COMMAND, function(cmd)
   if type(cmd) == "table" then
-    dispatch(cmd)
+    dispatch(cmd, false)
   end
 end)
 
-function onIpc(event)
-  dispatch({ action = event })
+function onConfigChanged()
+  noctalia.setUpdateInterval(pollMs())
+  poll()
 end
 
+function onSuspend()
+end
 
+function onResume()
+  poll()
+end
+
+function onIpc(event)
+  dispatch({ action = event }, true)
+end
+
+noctalia.setUpdateInterval(pollMs())
 poll()
 
 function update()

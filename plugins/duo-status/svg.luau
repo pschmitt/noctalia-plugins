@@ -1,47 +1,58 @@
 --!nonstrict
 -- iPhone Duo parametric SVG generator:
--- Draws a circular status badge with an outer battery arc, a center Wi-Fi glyph,
--- and 4 signal dots curved along the bottom opening.
+-- Draws a circular status badge with an outer 270° battery arc, a center
+-- Wi-Fi/Ethernet glyph, and 4 signal dots curved along the bottom opening.
 
 local M = {}
 
 local CACHE_KEY = "@cacheKey@"
-if CACHE_KEY:find("@") then
-  CACHE_KEY = "v3"
+if CACHE_KEY:find("@", 1, true) then
+  CACHE_KEY = "v4"
 end
+
+local FIND_BIN = "@find@"
+if FIND_BIN:find("@", 1, true) then
+  FIND_BIN = "find"
+end
+
 local SIZE = 64
 local CENTER = SIZE / 2
 local RADIUS = 24
 local STROKE_W = 5.6
 local CIRCUMFERENCE = 2 * math.pi * RADIUS
-local ARC_SPAN_DEG = 255
+local ARC_SPAN_DEG = 270
 local GAP_DEG = 360 - ARC_SPAN_DEG
 local ARC_LENGTH = (ARC_SPAN_DEG / 360.0) * CIRCUMFERENCE
 local START_ANGLE = 90 + GAP_DEG / 2.0
 
--- 4 signal dots spaced across the bottom gap (centered around 90 deg)
-local DOT_ANGLES = { 126, 102, 78, 54 }
+-- 4 signal dots spaced evenly across the 90° bottom opening (centered at 90°).
+local DOT_ANGLES = { 120, 100, 80, 60 }
 local DOT_RADIUS = 3.0
 
-local function sanitizeColor(hex)
-  if type(hex) ~= "string" or hex == "" then return "currentColor" end
-  return hex
+-- In-memory cache of generated SVG paths so repeated renders skip sync fileExists.
+local readyPaths = {}
+
+local function keyToken(s)
+  return tostring(s or ""):gsub("[^%w]", "")
 end
 
 local function generateSvg(batteryPct, signalPct, charging, powerSaver, netType, colors)
   local fgNormal = colors.normal or "#E2E8F0"
-  local trackColor = "rgba(226, 232, 240, 0.22)"
-  local bgColor = "#16161E"
+  local trackColor = colors.track or "#475569"
+  local bgColor = colors.bg or "#16161E"
+  local criticalColor = colors.critical or "#FF3B30"
+  local chargingColor = colors.charging or "#34C759"
+  local powerSaverColor = colors.powerSaver or "#FFCC00"
 
   local batteryColor = fgNormal
   if charging then
-    batteryColor = colors.charging or "#34C759"
+    batteryColor = chargingColor
   elseif powerSaver then
-    batteryColor = colors.powerSaver or "#FFCC00"
+    batteryColor = powerSaverColor
   elseif batteryPct <= (colors.criticalThreshold or 10) then
-    batteryColor = colors.critical or "#FF3B30"
+    batteryColor = criticalColor
   elseif batteryPct <= (colors.lowThreshold or 20) then
-    batteryColor = colors.powerSaver or "#FFCC00"
+    batteryColor = powerSaverColor
   end
 
   local fillFraction = math.clamp(batteryPct / 100.0, 0.0, 1.0)
@@ -70,9 +81,10 @@ local function generateSvg(batteryPct, signalPct, charging, powerSaver, netType,
     local cy = CENTER + RADIUS * math.sin(rad)
     local isDotActive = (i <= dotsActive)
     local dotColor = isDotActive and fgNormal or trackColor
+    local dotOpacity = isDotActive and "1" or "0.4"
     dotsParts[#dotsParts + 1] = string.format(
-      '<circle cx="%.2f" cy="%.2f" r="%.2f" fill="%s" />',
-      cx, cy, DOT_RADIUS, dotColor
+      '<circle cx="%.2f" cy="%.2f" r="%.2f" fill="%s" opacity="%s" />',
+      cx, cy, DOT_RADIUS, dotColor, dotOpacity
     )
   end
 
@@ -82,24 +94,28 @@ local function generateSvg(batteryPct, signalPct, charging, powerSaver, netType,
   local swInner = 3.2
   local swOuter = 3.4
   local wedgeR = 2.8
-  -- Focal point so that vertical midpoint of the glyph is optically and
-  -- geometrically centered at CENTER (32.0).
   local fy = CENTER + (rOuter + swOuter / 2.0 - 1.2) / 2.0
 
   local dx1 = rInner * 0.7071
   local dy1 = -rInner * 0.7071
-  local innerArc = string.format("M %.2f %.2f A %.2f %.2f 0 0 1 %.2f %.2f",
-    CENTER - dx1, fy + dy1, rInner, rInner, CENTER + dx1, fy + dy1)
+  local innerArc = string.format(
+    "M %.2f %.2f A %.2f %.2f 0 0 1 %.2f %.2f",
+    CENTER - dx1, fy + dy1, rInner, rInner, CENTER + dx1, fy + dy1
+  )
 
   local dx2 = rOuter * 0.7071
   local dy2 = -rOuter * 0.7071
-  local outerArc = string.format("M %.2f %.2f A %.2f %.2f 0 0 1 %.2f %.2f",
-    CENTER - dx2, fy + dy2, rOuter, rOuter, CENTER + dx2, fy + dy2)
+  local outerArc = string.format(
+    "M %.2f %.2f A %.2f %.2f 0 0 1 %.2f %.2f",
+    CENTER - dx2, fy + dy2, rOuter, rOuter, CENTER + dx2, fy + dy2
+  )
 
   local wx = wedgeR * 0.7071
   local wy = -wedgeR * 0.7071
-  local wedge = string.format("M %.2f %.2f L %.2f %.2f A %.2f %.2f 0 0 1 %.2f %.2f Z",
-    CENTER, fy + 1.2, CENTER - wx, fy + wy, wedgeR, wedgeR, CENTER + wx, fy + wy)
+  local wedge = string.format(
+    "M %.2f %.2f L %.2f %.2f A %.2f %.2f 0 0 1 %.2f %.2f Z",
+    CENTER, fy + 1.2, CENTER - wx, fy + wy, wedgeR, wedgeR, CENTER + wx, fy + wy
+  )
 
   local centerGlyph
   if netType == "ethernet" then
@@ -114,10 +130,9 @@ local function generateSvg(batteryPct, signalPct, charging, powerSaver, netType,
       <path d="%s" fill="%s" stroke="none" opacity="0.35" />
       <path d="%s" stroke-width="%.1f" opacity="0.35" />
       <path d="%s" stroke-width="%.1f" opacity="0.35" />
-      <path d="M 23 23 L 41 41" stroke="#FF3B30" stroke-width="2.6" />
-    </g>]], trackColor, wedge, trackColor, innerArc, swInner, outerArc, swOuter)
+      <path d="M 23 23 L 41 41" stroke="%s" stroke-width="2.6" />
+    </g>]], trackColor, wedge, trackColor, innerArc, swInner, outerArc, swOuter, criticalColor)
   else
-    -- iPhone Duo 2-wave Wi-Fi + base wedge
     centerGlyph = string.format([[
     <g stroke="%s" stroke-linecap="round" fill="none">
       <path d="%s" fill="%s" stroke="none" />
@@ -126,19 +141,18 @@ local function generateSvg(batteryPct, signalPct, charging, powerSaver, netType,
     </g>]], fgNormal, wedge, fgNormal, innerArc, swInner, outerArc, swOuter)
   end
 
-  -- Charging lightning badge
   local boltGlyph = ""
   if charging then
     boltGlyph = string.format([[
     <g transform="translate(44, 11)" fill="%s" stroke="%s" stroke-width="1.0">
       <path d="M 2.5 -5 L -2 0.5 L 0.5 0.8 L -2 5 L 3.5 -0.5 L 1 -0.8 Z" />
-    </g>]], colors.charging or "#34C759", bgColor)
+    </g>]], chargingColor, bgColor)
   end
 
   return string.format([[<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d">
   <!-- Battery Background Track -->
   <circle cx="%d" cy="%d" r="%d" fill="none"
-          stroke="%s" stroke-width="%.1f"
+          stroke="%s" stroke-opacity="0.35" stroke-width="%.1f"
           stroke-linecap="round"
           stroke-dasharray="%.2f %.2f"
           transform="rotate(%.1f %d %d)" />
@@ -170,37 +184,68 @@ end
 
 function M.ensure(batteryPct, signalPct, charging, powerSaver, netType, colors)
   local dataDir = noctalia.pluginDataDir()
-  if not dataDir or dataDir == "" then return "" end
+  if not dataDir or dataDir == "" then
+    return ""
+  end
 
   local bBucket = math.floor(math.clamp(batteryPct or 0, 0, 100) / 2) * 2
   local sBucket = math.floor(math.clamp(signalPct or 0, 0, 100) / 10) * 10
   local cTag = charging and "c1" or "c0"
   local pTag = powerSaver and "p1" or "p0"
-  local nTag = netType or "wifi"
+  local nTag = keyToken(netType or "wifi")
+  local modeTag = colors.dark and "dk" or "lt"
 
-  local filename = string.format("duo-%s-%d-%d-%s-%s-%s.svg", CACHE_KEY, bBucket, sBucket, cTag, pTag, nTag)
+  local colorSig = table.concat({
+    keyToken(colors.normal),
+    keyToken(colors.charging),
+    keyToken(colors.powerSaver),
+    keyToken(colors.critical),
+    keyToken(colors.track),
+    keyToken(colors.bg),
+    tostring(colors.lowThreshold or 20),
+    tostring(colors.criticalThreshold or 10),
+    modeTag,
+  }, "-")
+
+  local filename = string.format("duo-%s-%d-%d-%s-%s-%s-%s.svg", CACHE_KEY, bBucket, sBucket, cTag, pTag, nTag, colorSig)
   local filePath = dataDir .. "/" .. filename
 
-  if noctalia.fileExists(filePath) then
+  if readyPaths[filePath] then
     return filePath
   end
 
-  local svgCode = generateSvg(bBucket, sBucket, charging, powerSaver, nTag, colors)
-  noctalia.writeFile(filePath, svgCode)
-  return filePath
+  local svgCode = generateSvg(bBucket, sBucket, charging, powerSaver, netType or "wifi", colors)
+  local ok = noctalia.writeFile(filePath, svgCode)
+  if ok then
+    readyPaths[filePath] = true
+    return filePath
+  end
+  return ""
 end
 
 function M.prune()
   local dataDir = noctalia.pluginDataDir()
-  if not dataDir or dataDir == "" then return end
-  local cmd = "@find@ '" .. dataDir .. "' -maxdepth 1 -type f -name 'duo-*.svg' "
-    .. "-not -name 'duo-" .. CACHE_KEY .. "-*' -delete"
-  if cmd:find("@find@") then return end
-  noctalia.runAsync(cmd, function(result)
+  if not dataDir or dataDir == "" then
+    return
+  end
+  noctalia.runAsync({
+    FIND_BIN,
+    dataDir,
+    "-maxdepth",
+    "1",
+    "-type",
+    "f",
+    "-name",
+    "duo-*.svg",
+    "-not",
+    "-name",
+    "duo-" .. CACHE_KEY .. "-*",
+    "-delete",
+  }, function(result)
     if result.exitCode ~= 0 and result.stderr ~= "" then
       noctalia.log("duo-status: cache prune failed: " .. result.stderr)
     end
-  end)
+  end, 5000)
 end
 
 return M

@@ -1,14 +1,29 @@
 --!nonstrict
 
-local ring = require("./ring.luau")
 local shared = require("./shared.luau")
 
--- One cache generation per build; drop the others.
-ring.prune()
-local items = noctalia.state.get("ha_ai_usage.items") or {}
-local errorMessage = noctalia.state.get("ha_ai_usage.error") or ""
-local problems = noctalia.state.get("ha_ai_usage.problems") or {}
+local items = {}
+local errorMessage = ""
+local problems = {}
+local lastRefreshedAt = 0
 local panelOpen = false
+
+local function applyState(state)
+  if type(state) ~= "table" then return false end
+  items = type(state.items) == "table" and state.items or {}
+  errorMessage = type(state.error) == "string" and state.error or ""
+  problems = type(state.problems) == "table" and state.problems or {}
+  local refreshedAt = tonumber(state.refreshed_at) or 0
+  local completed = state.refreshing ~= true and (refreshedAt ~= lastRefreshedAt or errorMessage ~= "")
+  if refreshedAt > 0 then lastRefreshedAt = refreshedAt end
+  return completed
+end
+
+applyState(noctalia.state.get("ha_ai_usage.state"))
+
+local function animationsEnabled()
+  return noctalia.getConfig("animations_enabled") ~= false
+end
 
 local function providerIcon(card, size, color)
   if card.image then return ui.image({ path = card.image, width = size, height = size, fit = "contain" }) end
@@ -18,38 +33,36 @@ end
 -- The reset-countdown ring on the left, usage percentage on the right (a
 -- linear bar): the bar answers "how much is used", the ring answers "how
 -- long until it's back", and neither substitutes for the other.
--- The ring tracks time, the bar tracks usage, so they answer different
--- questions and get their own colours: the ring warms up as its window runs
--- out (orange on the last quarter, red on the last tenth) regardless of how
--- much of the quota is actually spent. Same palette roles as the usage
--- colours, so a card still reads as one thing.
--- None of the shipped palettes has an orange role (Indigo's tertiary, which
--- the usage colours use for their warning band, is lavender), so the
--- mid-band default is a literal hex. All three take a palette role name or a
--- hex, same as every other colour setting here.
-local function ringVisual(metric, size)
-  local fraction, hasWindow = ring.fraction(metric)
-  local color = ring.color(fraction, hasWindow)
-  local imagePath = ring.ensure(fraction, ring.fillColor(fraction, hasWindow))
-  if imagePath ~= nil then
-    return ui.image({ path = imagePath, width = size, height = size, fit = "contain" })
-  end
-  -- Same footprint as the image it stands in for: a bare glyph is narrower,
-  -- which shunts the whole text column sideways until the PNG lands.
-  return ui.row({ width = size, height = size, align = "center", justify = "center" }, {
-    ui.glyph({ name = "chart-donut-3", size = math.floor(size * 0.6), color = color }),
+local function ringVisual(metric, size, compact)
+  local fraction, hasWindow = shared.ringFraction(metric)
+  local color = shared.ringColor(fraction, hasWindow)
+  return ui.row({
+    width = size,
+    height = size,
+    align = "center",
+    justify = "center",
+    tooltip = shared.ringTooltip(metric),
+  }, {
+    ui.ring({
+      width = size,
+      height = size,
+      progress = fraction,
+      fill = color,
+      track = "on_surface/0.16",
+      thickness = compact and 5.5 or 7,
+    }),
   })
 end
 
 -- Windowless metrics (Copilot's category quotas) have no countdown to draw,
 -- but they belong in the same column as the rings: an empty box the width of
 -- one keeps their label, bar and countdown on the same left edge.
-local function ringSlot(metric, size)
+local function ringSlot(metric, size, compact)
   if shared.windowSeconds(metric.window) == nil then
     -- Explicitly zero-alpha: a fill-less ui.box still paints a hairline.
     return ui.box({ width = size, height = size, fill = "on_surface/0" })
   end
-  return ringVisual(metric, size)
+  return ringVisual(metric, size, compact)
 end
 
 -- The text side of a ring card: headline, bar, reset countdown, pace.
@@ -57,15 +70,12 @@ end
 -- only shrinks fonts/gaps to fit more providers per screen.
 local function ringLines(metric, compact)
   local color = shared.colorFor(metric.used)
-  -- Pace sits beside the label rather than on a line of its own: it is a
-  -- two-glyph aside, and a whole row per metric costs more vertical space
-  -- than the panel can spare once every metric is stacked in one card.
   local heading = {
     ui.label({ text = metric.label, fontSize = compact and 12 or 13, fontWeight = "bold", maxLines = 1 }),
   }
   if metric.pace ~= nil then
     local paceColor = shared.paceColor(metric.pace)
-    heading[#heading + 1] = ui.row({ align = "center", gap = 3 }, {
+    heading[#heading + 1] = ui.row({ align = "center", gap = 3, tooltip = shared.paceTooltip(metric.pace) }, {
       ui.glyph({ name = shared.paceGlyph(metric.pace), size = compact and 9 or 10, color = paceColor }),
       ui.label({ text = shared.paceText(metric.pace), fontSize = compact and 9 or 10, color = paceColor, maxLines = 1 }),
     })
@@ -79,32 +89,23 @@ local function ringLines(metric, compact)
   if metric.used ~= nil then
     lines[#lines + 1] = ui.progress({ progress = metric.used / 100, fill = color, track = "on_surface/0.16", height = compact and 4 or 6, radius = 6 })
   end
-  -- A hover-tooltip button (ui.button, the only control that carries one)
-  -- turned out to render worse than the problem it solved: no visible
-  -- tooltip in practice, and the button's own hover fill/padding looked
-  -- broken next to a plain label. Simplest fix -- put the absolute end time
-  -- right on the line instead of hiding it behind a hover: same " · "
-  -- separator the banked-resets line above already uses for a second fact
-  -- tacked onto a countdown.
   local resetLine = "—"
   if metric.reset ~= "" then
     resetLine = "Reset " .. shared.resetText(metric.reset)
-    -- Only worth appending when the row itself is the relative countdown;
-    -- an absolute reset_time_format already shows this and would just repeat
-    -- itself.
     if shared.config("reset_time_format", "relative") == "relative" then
       resetLine ..= " · " .. shared.resetAbsoluteText(metric.reset)
     end
   end
-  lines[#lines + 1] = ui.label({ text = resetLine, fontSize = compact and 10 or 11, color = "on_surface_variant", maxLines = 1 })
+  local fullReset = shared.resetFullText(metric.reset)
+  local resetNode = ui.label({ text = resetLine, fontSize = compact and 10 or 11, color = "on_surface_variant", maxLines = 1 })
+  if fullReset ~= nil then
+    lines[#lines + 1] = ui.row({ tooltip = "Resets " .. fullReset }, { resetNode })
+  else
+    lines[#lines + 1] = resetNode
+  end
   return lines
 end
 
--- Instead of one card per window sitting side by side (which halves the width
--- each bar gets), keep every provider in one card and arrange its metrics in
--- the configured one- or two-column grid. Providers differ in how many
--- headline windows they have (Copilot one, Antigravity five), so a final
--- unmatched metric is balanced with a flex spacer rather than stretching.
 local RING_DISPLAY_SIZE = 34
 local RING_DISPLAY_SIZE_COMPACT = 28
 -- Leave a wider gutter between side-by-side quota columns.
@@ -115,13 +116,22 @@ local function panelColumns()
 end
 
 local function metricWidget(metric, compact)
+  local tooltipParts = {}
+  local fullReset = shared.resetFullText(metric.reset)
+  if fullReset ~= nil then tooltipParts[#tooltipParts + 1] = "Resets " .. fullReset end
+  local paceTip = shared.paceTooltip(metric.pace)
+  if paceTip ~= nil then tooltipParts[#tooltipParts + 1] = paceTip end
   return ui.row({
     align = "center",
     gap = compact and 8 or 10,
     flexGrow = 1,
   }, {
-    ringSlot(metric, compact and RING_DISPLAY_SIZE_COMPACT or RING_DISPLAY_SIZE),
-    ui.column({ gap = 3, flexGrow = 1 }, ringLines(metric, compact)),
+    ringSlot(metric, compact and RING_DISPLAY_SIZE_COMPACT or RING_DISPLAY_SIZE, compact),
+    ui.column({
+      gap = 3,
+      flexGrow = 1,
+      tooltip = #tooltipParts > 0 and table.concat(tooltipParts, "\n") or nil,
+    }, ringLines(metric, compact)),
   })
 end
 
@@ -162,9 +172,6 @@ local function ringCard(metrics, compact, columns)
   return ui.column({
     gap = 0,
     align = "stretch",
-    -- Keep this wrapper transparent: filling it with the same translucent
-    -- surface as the parent card would composite a second layer and look
-    -- different from the surrounding card.
     radius = compact and 10 or 12,
     padding = compact and 7 or 10,
     flexGrow = 1,
@@ -180,10 +187,6 @@ local function card(card, compact, allMetrics, columns)
       rest[#rest + 1] = metric
     end
   end
-  -- Providers with no fixed-length window (Copilot's category quotas) never
-  -- produce a headline metric above, which left their card without a ring
-  -- entirely. Promote the card's primary metric into one ring so every card
-  -- gets at least one, same as Claude/Codex/Antigravity.
   if #headline == 0 and card.primary ~= nil and card.primary.reset ~= "" then
     headline[#headline + 1] = card.primary
     for i, metric in ipairs(rest) do
@@ -193,13 +196,19 @@ local function card(card, compact, allMetrics, columns)
       end
     end
   end
+  local primaryUsed = card.primary and card.primary.used or nil
   local titleRow = {
-    providerIcon(card, compact and 14 or 18, shared.colorFor(card.primary.used)),
+    providerIcon(card, compact and 14 or 18, shared.colorFor(primaryUsed)),
     ui.label({ text = card.label, fontSize = compact and 13 or 15, fontWeight = "bold", flexGrow = 1 }),
   }
   local bankedText = shared.bankedResetsText(card.bankedAvailable, card.bankedExpiry)
   if bankedText ~= nil then
-    titleRow[#titleRow + 1] = ui.row({ align = "center", gap = 4 }, {
+    local bankedFull = shared.resetFullText(card.bankedExpiry)
+    titleRow[#titleRow + 1] = ui.row({
+      align = "center",
+      gap = 4,
+      tooltip = bankedFull and ("Next banked reset expires " .. bankedFull) or nil,
+    }, {
       ui.glyph({ name = "ticket", size = compact and 10 or 11, color = "on_surface_variant" }),
       ui.label({ text = bankedText, fontSize = compact and 9 or 10, color = "on_surface_variant", maxLines = 1 }),
     })
@@ -207,10 +216,6 @@ local function card(card, compact, allMetrics, columns)
   local sections = {
     ui.row({ align = "center", gap = compact and 6 or 8 }, titleRow),
   }
-  -- `rest` is the metrics with no fixed-length window of their own
-  -- (Copilot's Chat/Completions once Premium is promoted above): the ones
-  -- panel_all_metrics=false hides, keeping only each card's headline windows
-  -- (or its promoted primary for Copilot).
   if #headline > 0 or (allMetrics and #rest > 0) then
     local ordered = {}
     for _, metric in ipairs(headline) do ordered[#ordered + 1] = metric end
@@ -227,23 +232,29 @@ local function card(card, compact, allMetrics, columns)
   }, sections)
 end
 
--- Refreshing: the refresh buttons cycle an hourglass until fresh items (or an
--- error) arrive, or REFRESH_TIMEOUT_MS passes. Glyphs cannot be rotated, so
--- the motion is a glyph swap on the panel's frame tick, which only runs while
--- a refresh is in flight.
+-- Refreshing: rotate the refresh glyph smoothly on the frame tick while a
+-- refresh is in flight (when animations_enabled is true), or fall back to a
+-- static icon with a 1s timeout guard when animations are disabled.
 local REFRESH_TIMEOUT_MS = 8000
-local BUSY_GLYPHS = { "hourglass-empty", "hourglass-low", "hourglass-high", "hourglass" }
-local BUSY_INTERVAL_MS = 200
+local SPIN_STEP_MS = 50
+local SPIN_DEG_PER_STEP = 30
 local refreshingSince = nil
-local busyFrame = 1
-local busyElapsedMs = 0
+local spinAngle = 0
+local spinElapsedMs = 0
 local commandSerial = 0
 
 local function refreshGlyph()
-  if refreshingSince ~= nil and noctalia.getConfig("animations_enabled") ~= false then
-    return BUSY_GLYPHS[busyFrame]
+  if refreshingSince ~= nil and animationsEnabled() then
+    return ui.glyph({ name = "refresh", rotation = spinAngle })
   end
   return "refresh"
+end
+
+local function syncRefreshTicks()
+  local active = panelOpen and refreshingSince ~= nil
+  local animate = active and animationsEnabled()
+  panel.setNeedsFrameTick(animate)
+  panel.setWantsSecondTicks(active and not animate)
 end
 
 -- The nonce keeps two identical commands distinct state values, so a second
@@ -253,11 +264,6 @@ local function sendCommand(action, path)
   noctalia.state.set("ha_ai_usage.command", { action = action, path = path, n = tostring(noctalia.nowMs()) .. "-" .. tostring(commandSerial) })
 end
 
--- One row per broken integration instance, above the cards: the account it
--- belongs to has no card (no usable sensors), so this is where it shows up.
--- The button opens the integration's page, not Repairs: the REST API cannot
--- tell whether a repair exists, and the integration page shows a pending
--- re-authentication ("Attention required") as well as setup errors.
 local function problemRow(problem, compact)
   return ui.row({ fill = "error/0.1", radius = 10, paddingH = 10, paddingV = compact and 6 or 8, align = "center", gap = 8 }, {
     ui.glyph({ name = "alert-triangle", size = compact and 14 or 16, color = "error" }),
@@ -278,7 +284,7 @@ end
 
 local function render()
   if not panelOpen then return end
-  panel.setNeedsFrameTick(refreshingSince ~= nil)
+  syncRefreshTicks()
   local compact = noctalia.getConfig("panel_compact") == true
   local allMetrics = noctalia.getConfig("panel_all_metrics") ~= false
   local columns = panelColumns()
@@ -309,11 +315,6 @@ local function render()
       ui.button({ glyph = "x", variant = "ghost", tooltip = "Close", onClick = "onCloseClicked" }),
     }),
   })
-  -- filterCards both filters and orders: with terms, a card lands right
-  -- after the first term that matched it (bar.luau's card_filter does the
-  -- same), so "Codex, Pro" puts Codex first even though the bar's own
-  -- provider-then-label sort would put Claude Pro ahead of it. Empty terms
-  -- return the input unchanged -- every card, in shared.cards' own order.
   local cards = shared.filterCards(shared.cards(items), shared.config("panel_card_filter", ""))
   local content = {}
   for _, item in ipairs(cards) do content[#content + 1] = card(item, compact, allMetrics, columns) end
@@ -340,53 +341,76 @@ local function render()
   panel.render(ui.column({ padding = compact and 10 or 14, gap = compact and 6 or 10 }, children))
 end
 
-noctalia.state.watch("ha_ai_usage.items", function(value)
-  items = type(value) == "table" and value or {}
-  refreshingSince = nil
+noctalia.state.watch("ha_ai_usage.state", function(value)
+  local completed = applyState(value)
+  if completed then
+    refreshingSince = nil
+    spinAngle = 0
+    spinElapsedMs = 0
+  end
   render()
 end)
-noctalia.state.watch("ha_ai_usage.error", function(value)
-  errorMessage = type(value) == "string" and value or ""
-  refreshingSince = nil
-  render()
-end)
-noctalia.state.watch("ha_ai_usage.problems", function(value)
-  problems = type(value) == "table" and value or {}
-  render()
-end)
+
 function onConfigChanged() render() end
+
 function onOpen()
   panelOpen = true
   refreshingSince = noctalia.nowMs()
+  spinAngle = 0
+  spinElapsedMs = 0
   sendCommand("refresh")
   render()
 end
+
 function onClose()
   panelOpen = false
   refreshingSince = nil
+  spinAngle = 0
+  spinElapsedMs = 0
   panel.setNeedsFrameTick(false)
+  panel.setWantsSecondTicks(false)
 end
-function onFrameTick(deltaMs)
-  local changed = false
+
+function update()
   if refreshingSince ~= nil and noctalia.nowMs() - refreshingSince >= REFRESH_TIMEOUT_MS then
     refreshingSince = nil
-    changed = true
+    spinAngle = 0
+    spinElapsedMs = 0
+    render()
   end
-  busyElapsedMs += tonumber(deltaMs) or BUSY_INTERVAL_MS
-  if busyElapsedMs >= BUSY_INTERVAL_MS then
-    busyElapsedMs = busyElapsedMs % BUSY_INTERVAL_MS
-    busyFrame = busyFrame % #BUSY_GLYPHS + 1
-    changed = true
+end
+
+function onFrameTick(deltaMs)
+  if refreshingSince == nil or not animationsEnabled() then
+    syncRefreshTicks()
+    return
   end
-  -- The tick fires every display frame; the glyph only changes every
-  -- BUSY_INTERVAL_MS, so rebuilding the tree on the frames in between is waste.
+  local changed = false
+  if noctalia.nowMs() - refreshingSince >= REFRESH_TIMEOUT_MS then
+    refreshingSince = nil
+    spinAngle = 0
+    spinElapsedMs = 0
+    changed = true
+  else
+    spinElapsedMs += tonumber(deltaMs) or SPIN_STEP_MS
+    if spinElapsedMs >= SPIN_STEP_MS then
+      local steps = math.floor(spinElapsedMs / SPIN_STEP_MS)
+      spinElapsedMs = spinElapsedMs % SPIN_STEP_MS
+      spinAngle = (spinAngle + steps * SPIN_DEG_PER_STEP) % 360
+      changed = true
+    end
+  end
   if changed then render() end
 end
+
 function onRefresh()
   refreshingSince = noctalia.nowMs()
+  spinAngle = 0
+  spinElapsedMs = 0
   render()
   sendCommand("refresh")
 end
+
 function onOpenHa() sendCommand("open_dashboard") end
 function onSettings() noctalia.openSettings() end
 function onCloseClicked() panel.close() end

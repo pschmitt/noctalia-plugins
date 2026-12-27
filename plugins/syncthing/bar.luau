@@ -21,12 +21,16 @@ local function logo(state)
   })
 end
 
-local snapshot = nil
+local initial = noctalia.state.get("st.snapshot")
+local snapshot = type(initial) == "table" and initial or nil
 local cmdNonce = 0
 
 local function sendCmd(action)
   cmdNonce += 1
-  noctalia.state.set("st.cmd", noctalia.json.encode({ n = cmdNonce, action = action }))
+  noctalia.state.set("st.cmd", {
+    n = `{noctalia.nowMs()}-{cmdNonce}`,
+    action = action,
+  })
 end
 
 local function stateOf()
@@ -118,20 +122,12 @@ local function render()
   barWidget.setTooltip(tooltipRows())
 end
 
-noctalia.state.watch("st.snapshot", function(encoded)
-  snapshot = encoded and noctalia.json.decode(encoded) or nil
+noctalia.state.watch("st.snapshot", function(val)
+  snapshot = type(val) == "table" and val or nil
   render()
 end)
 
-function update()
-  noctalia.setUpdateInterval(2000)
-  -- state.watch only fires on the next publish, so a widget created after the
-  -- service's last poll would sit at "unconfigured" until then; read whatever
-  -- snapshot is already there.
-  if not snapshot then
-    local encoded = noctalia.state.get("st.snapshot")
-    snapshot = encoded and noctalia.json.decode(encoded) or nil
-  end
+function onConfigChanged()
   render()
 end
 
@@ -144,3 +140,5 @@ function onIpc(event)
     sendCmd("refresh")
   end
 end
+
+render()

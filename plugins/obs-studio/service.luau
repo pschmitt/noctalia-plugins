@@ -8,11 +8,54 @@
 
 local configFile = require("./lib/config.luau")
 
+-- Noctalia caps async work per plugin entry (4 file reads, 8 commands) and
+-- across all plugins (32 commands). Beyond a cap the call returns false and
+-- never runs its callback, which would leave a poll in flight forever. Queue
+-- up to the per-entry cap and report a refused call as a failed one.
+local function limitAsync(start, limit, refused)
+  local active, head, tail = 0, 1, 0
+  local waiting = {}
+  local launch
+
+  local function pump()
+    while active < limit and head <= tail do
+      local job = waiting[head]
+      waiting[head] = nil
+      head += 1
+      launch(job[1], job[2], job[3])
+    end
+  end
+
+  launch = function(target, callback, timeoutMs)
+    active += 1
+    local function done(...)
+      active -= 1
+      pump()
+      callback(...)
+    end
+    if not start(target, done, timeoutMs) then
+      done(refused())
+    end
+  end
+
+  return function(target, callback, timeoutMs)
+    tail += 1
+    waiting[tail] = { target, callback, timeoutMs }
+    pump()
+  end
+end
+
+local runAsync = limitAsync(noctalia.runAsync, 8, function()
+  return { exitCode = -1, stdout = "", stderr = "too many commands in flight" }
+end)
+
 local SNAPSHOT = "obs.snapshot"
 local COMMAND = "obs.command"
+local PANEL_OPEN_KEY = "obs.panel_open"
 local STATUS_TIMEOUT_MS = 4000
 local ACTION_TIMEOUT_MS = 8000
 local CUSTOM_BUTTONS_FILE = "obs-studio.yaml"
+local FILE_CACHE_TTL_MS = 60000
 
 local snapshot = {
   connected = false,
@@ -28,53 +71,192 @@ local snapshot = {
 }
 
 local polling = false
+local panelIsOpen = noctalia.state.get(PANEL_OPEN_KEY) == true
 
 -- After a launch, poll faster than the configured refresh_interval for a
 -- while so the bar/panel pick up the new connection within a couple of
--- seconds of OBS actually starting, rather than waiting out whatever
--- (possibly minutes-long) interval was configured.
+-- seconds of OBS actually starting. When OBS stays disconnected, back off to
+-- a slower interval so we don't fork obs-cli every few seconds while idle.
 local FAST_POLL_MS = 1000
-local FAST_POLL_TICKS = 30 -- ~30s at FAST_POLL_MS, generous for a slow OBS start
+local FAST_POLL_TICKS = 30
 local fastPollTicksLeft = 0
 
-local function normalIntervalMs()
-  return (tonumber(noctalia.getConfig("refresh_interval")) or 5) * 1000
-end
+-- Async file caches for password_file and obs-studio.yaml to avoid blocking
+-- the main thread with synchronous readFile() on every poll.
+local cachedPassword = ""
+local cachedPasswordPath = ""
+local passwordLoadedAt = 0
+local passwordLoading = false
+local passwordWaiters = {}
+
+local cachedCustomButtons = {}
+local customButtonsLoadedAt = 0
+local customButtonsLoading = false
+local customButtonsWaiters = {}
 
 local function trim(value)
   return noctalia.string.trim(tostring(value or ""))
 end
 
-local function expandHome(path)
-  path = trim(path)
-  if path:sub(1, 2) == "~/" then
-    local home = noctalia.getenv("HOME") or ""
-    return home .. path:sub(2)
-  end
-  return path
+local function normalIntervalMs()
+  return math.clamp(math.floor(tonumber(noctalia.getConfig("refresh_interval")) or 5), 2, 60) * 1000
 end
 
-local function password()
-  local path = expandHome(noctalia.getConfig("password_file"))
-  if path == "" then return "" end
-  local content = noctalia.readFile(path)
-  return content and trim(content) or ""
+local function disconnectedIntervalMs()
+  return math.min(60000, math.max(normalIntervalMs() * 2, 15000))
+end
+
+local function syncPollInterval()
+  if fastPollTicksLeft > 0 then
+    noctalia.setUpdateInterval(FAST_POLL_MS)
+  elseif snapshot.connected then
+    noctalia.setUpdateInterval(normalIntervalMs())
+  else
+    noctalia.setUpdateInterval(disconnectedIntervalMs())
+  end
+end
+
+local function passwordPath()
+  local raw = trim(noctalia.getConfig("password_file"))
+  if raw == "" then
+    return ""
+  end
+  return noctalia.expandPath(raw)
+end
+
+local function ensurePassword(onReady)
+  local path = passwordPath()
+  if path == "" then
+    cachedPassword = ""
+    cachedPasswordPath = ""
+    passwordLoadedAt = noctalia.nowMs()
+    onReady()
+    return
+  end
+  local now = noctalia.nowMs()
+  if path == cachedPasswordPath and passwordLoadedAt > 0 and (now - passwordLoadedAt) < FILE_CACHE_TTL_MS then
+    onReady()
+    return
+  end
+  table.insert(passwordWaiters, onReady)
+  if passwordLoading then
+    return
+  end
+  passwordLoading = true
+  local targetPath = path
+  local queued = noctalia.readFileAsync(targetPath, function(content, _err)
+    passwordLoading = false
+    cachedPasswordPath = targetPath
+    cachedPassword = content and trim(content) or ""
+    passwordLoadedAt = noctalia.nowMs()
+    local waiters = passwordWaiters
+    passwordWaiters = {}
+    for _, cb in ipairs(waiters) do
+      cb()
+    end
+  end)
+  if not queued then
+    passwordLoading = false
+    local waiters = passwordWaiters
+    passwordWaiters = {}
+    for _, cb in ipairs(waiters) do
+      cb()
+    end
+  end
+end
+
+local function customButtonsPath()
+  local xdg = noctalia.getenv("XDG_CONFIG_HOME")
+  if type(xdg) == "string" and xdg ~= "" then
+    return xdg .. "/noctalia/" .. CUSTOM_BUTTONS_FILE
+  end
+  return noctalia.expandPath("~/.config/noctalia/" .. CUSTOM_BUTTONS_FILE)
+end
+
+local function parseCustomButtons(text)
+  if not text or text == "" then
+    return {}
+  end
+  local ok, parsed = pcall(configFile.parse, text)
+  if not ok or type(parsed) ~= "table" then
+    noctalia.log("obs-studio: failed to parse " .. CUSTOM_BUTTONS_FILE)
+    return {}
+  end
+  local buttons = {}
+  for _, button in parsed.buttons or {} do
+    if type(button.label) == "string" and button.label ~= "" then
+      table.insert(buttons, {
+        label = button.label,
+        icon = type(button.icon) == "string" and button.icon ~= "" and button.icon or "player-play",
+        obs_cli = type(button.obs_cli) == "table" and button.obs_cli or nil,
+        command = type(button.command) == "table" and button.command or nil,
+        filter_source = type(button.filter_source) == "string" and button.filter_source ~= "" and button.filter_source or nil,
+        filter_name = type(button.filter_name) == "string" and button.filter_name ~= "" and button.filter_name or nil,
+        filter_action = type(button.filter_action) == "string" and button.filter_action ~= "" and button.filter_action or "toggle",
+        state_filter_source = type(button.state_filter_source) == "string" and button.state_filter_source ~= "" and button.state_filter_source or nil,
+        state_filter_name = type(button.state_filter_name) == "string" and button.state_filter_name ~= "" and button.state_filter_name or nil,
+        active_scene = type(button.active_scene) == "string" and button.active_scene ~= "" and button.active_scene or nil,
+        bg = type(button.bg) == "string" and button.bg ~= "" and button.bg or nil,
+        fg = type(button.fg) == "string" and button.fg ~= "" and button.fg or nil,
+      })
+    end
+  end
+  return buttons
+end
+
+local function ensureCustomButtons(force, onReady)
+  local now = noctalia.nowMs()
+  if not force and customButtonsLoadedAt > 0 and (now - customButtonsLoadedAt) < FILE_CACHE_TTL_MS then
+    snapshot.customButtons = cachedCustomButtons
+    if onReady then onReady() end
+    return
+  end
+  if onReady then
+    table.insert(customButtonsWaiters, onReady)
+  end
+  if customButtonsLoading then
+    return
+  end
+  customButtonsLoading = true
+  local queued = noctalia.readFileAsync(customButtonsPath(), function(text, _err)
+    customButtonsLoading = false
+    cachedCustomButtons = parseCustomButtons(text)
+    snapshot.customButtons = cachedCustomButtons
+    customButtonsLoadedAt = noctalia.nowMs()
+    local waiters = customButtonsWaiters
+    customButtonsWaiters = {}
+    for _, cb in ipairs(waiters) do
+      cb()
+    end
+  end)
+  if not queued then
+    customButtonsLoading = false
+    local waiters = customButtonsWaiters
+    customButtonsWaiters = {}
+    for _, cb in ipairs(waiters) do
+      cb()
+    end
+  end
+end
+
+local function invalidateCaches()
+  passwordLoadedAt = 0
+  customButtonsLoadedAt = 0
 end
 
 -- Base argv shared by every obs-cli invocation: binary, connection flags, and
--- (only when configured) the password flag. `wantJson` appends `-j` for
--- commands that support structured output; the boolean status subcommands
--- deliberately don't use it (see below), relying on exit code instead.
+-- (only when configured) the cached password flag.
 local function obsCliArgv(subArgs, wantJson)
+  local cli = trim(noctalia.getConfig("obs_cli_path"))
+  local host = trim(noctalia.getConfig("host"))
   local argv = {
-    trim(noctalia.getConfig("obs_cli_path")) ~= "" and noctalia.getConfig("obs_cli_path") or "obs-cli",
-    "-H", trim(noctalia.getConfig("host")) ~= "" and noctalia.getConfig("host") or "localhost",
+    cli ~= "" and cli or "obs-cli",
+    "-H", host ~= "" and host or "localhost",
     "-P", tostring(tonumber(noctalia.getConfig("port")) or 6277),
   }
-  local pw = password()
-  if pw ~= "" then
+  if cachedPassword ~= "" then
     table.insert(argv, "-p")
-    table.insert(argv, pw)
+    table.insert(argv, cachedPassword)
   end
   if wantJson then
     table.insert(argv, "-j")
@@ -89,65 +271,13 @@ local function publish()
   noctalia.state.set(SNAPSHOT, snapshot)
 end
 
--- ── Custom buttons (declarative, read-only config) ──────────────────────────
--- ~/.config/noctalia/obs-studio.yaml, the same base-file convention
--- pschmitt/ha's ha.yaml uses -- a plain Home Manager-managed file, no writable
--- state overlay, since buttons aren't edited from the panel.
-
-local function xdgPath(variable, fallback)
-  local value = noctalia.getenv(variable)
-  if type(value) ~= "string" or value == "" then value = noctalia.getenv("HOME") .. fallback end
-  return value
-end
-
-local function customButtonsPath()
-  return xdgPath("XDG_CONFIG_HOME", "/.config") .. "/noctalia/" .. CUSTOM_BUTTONS_FILE
-end
-
-local function loadCustomButtons()
-  local text = noctalia.readFile(customButtonsPath())
-  if not text or text == "" then
-    snapshot.customButtons = {}
-    return
-  end
-  local ok, parsed = pcall(configFile.parse, text)
-  if not ok or type(parsed) ~= "table" then
-    noctalia.log("obs-studio: failed to parse " .. CUSTOM_BUTTONS_FILE)
-    snapshot.customButtons = {}
-    return
-  end
-  local buttons = {}
-  for _, button in parsed.buttons or {} do
-    if type(button.label) == "string" and button.label ~= "" then
-      table.insert(buttons, {
-        label = button.label,
-        icon = type(button.icon) == "string" and button.icon ~= "" and button.icon or "player-play",
-        obs_cli = type(button.obs_cli) == "table" and button.obs_cli or nil,
-        command = type(button.command) == "table" and button.command or nil,
-        -- Shorthand for the common "flip a source filter/effect" case (e.g.
-        -- OBS's Freeze filter) without having to spell out the equivalent
-        -- `obs_cli: [filter, toggle, Source, Filter]` array by hand.
-        filter_source = type(button.filter_source) == "string" and button.filter_source ~= "" and button.filter_source or nil,
-        filter_name = type(button.filter_name) == "string" and button.filter_name ~= "" and button.filter_name or nil,
-        filter_action = type(button.filter_action) == "string" and button.filter_action ~= "" and button.filter_action or "toggle",
-        state_filter_source = type(button.state_filter_source) == "string" and button.state_filter_source ~= "" and button.state_filter_source or nil,
-        state_filter_name = type(button.state_filter_name) == "string" and button.state_filter_name ~= "" and button.state_filter_name or nil,
-        active_scene = type(button.active_scene) == "string" and button.active_scene ~= "" and button.active_scene or nil,
-        bg = type(button.bg) == "string" and button.bg ~= "" and button.bg or nil,
-        fg = type(button.fg) == "string" and button.fg ~= "" and button.fg or nil,
-      })
-    end
-  end
-  snapshot.customButtons = buttons
-end
-
 -- ── Scene screenshot preview ─────────────────────────────────────────────────
 
 local previewToggle = false
 local capturingScreenshot = false
 
 local function captureScreenshot(onDone)
-  if noctalia.getConfig("panel_show_screenshot") == false or snapshot.currentScene == "" then
+  if not panelIsOpen or noctalia.getConfig("panel_show_screenshot") == false or not snapshot.connected or snapshot.currentScene == "" then
     if onDone then onDone() end
     return
   end
@@ -156,67 +286,73 @@ local function captureScreenshot(onDone)
     return
   end
   capturingScreenshot = true
-  previewToggle = not previewToggle
-  local runtimeDir = noctalia.getenv("XDG_RUNTIME_DIR") or "/tmp"
-  local targetPath = string.format("%s/noctalia-obs-preview-%s.jpg", runtimeDir, previewToggle and "1" or "2")
-  local argv = obsCliArgv({
-    "source", "screenshot",
-    "-o", targetPath,
-    "-f", "jpg",
-    "--compression-quality", "75",
-    "--width", "480",
-    "--height", "270",
-    snapshot.currentScene,
-  }, false)
-  noctalia.runAsync(argv, function(result)
-    capturingScreenshot = false
-    if result.exitCode == 0 then
-      snapshot.previewPath = targetPath
-      publish()
+  ensurePassword(function()
+    if not panelIsOpen or not snapshot.connected or snapshot.currentScene == "" then
+      capturingScreenshot = false
+      if onDone then onDone() end
+      return
     end
-    if onDone then onDone() end
-  end, STATUS_TIMEOUT_MS)
+    previewToggle = not previewToggle
+    local runtimeDir = noctalia.getenv("XDG_RUNTIME_DIR") or "/tmp"
+    local targetPath = string.format("%s/noctalia-obs-preview-%s.jpg", runtimeDir, previewToggle and "1" or "2")
+    local argv = obsCliArgv({
+      "source", "screenshot",
+      "-o", targetPath,
+      "-f", "jpg",
+      "--compression-quality", "75",
+      "--width", "480",
+      "--height", "270",
+      snapshot.currentScene,
+    }, false)
+    runAsync(argv, function(result)
+      capturingScreenshot = false
+      if result.exitCode == 0 then
+        snapshot.previewPath = targetPath
+        publish()
+      end
+      if onDone then onDone() end
+    end, STATUS_TIMEOUT_MS)
+  end)
 end
 
 -- ── Polling ──────────────────────────────────────────────────────────────────
 
--- Custom buttons can expose state when their configuration describes something
--- stable to query: state_filter_source/state_filter_name for an OBS filter, or
--- active_scene for an action that selects a scene. There is no equivalent for
--- arbitrary obs_cli/command buttons -- those run an action with no fixed
--- notion of "on" or "off" to query.
 local function pollButtonStates(onDone)
   local buttons = snapshot.customButtons
-  local index = 0
-  local function next_()
-    index += 1
-    local button = buttons[index]
-    if not button then
-      onDone()
-      return
-    end
+  local filterChecks = {}
+  for _, button in ipairs(buttons) do
     if button.active_scene then
       button.active = snapshot.currentScene == button.active_scene
-      next_()
-      return
+    else
+      local filterSource = button.state_filter_source or button.filter_source
+      local filterName = button.state_filter_name or button.filter_name
+      if filterSource and filterName then
+        table.insert(filterChecks, { button = button, source = filterSource, name = filterName })
+      else
+        button.active = nil
+      end
     end
-    local filterSource = button.state_filter_source or button.filter_source
-    local filterName = button.state_filter_name or button.filter_name
-    if not filterSource or not filterName then
-      button.active = nil
-      next_()
-      return
-    end
-    noctalia.runAsync(
-      obsCliArgv({ "-q", "filter", "status", filterSource, filterName }, false),
+  end
+
+  if #filterChecks == 0 then
+    onDone()
+    return
+  end
+
+  local remaining = #filterChecks
+  for _, check in ipairs(filterChecks) do
+    runAsync(
+      obsCliArgv({ "-q", "filter", "status", check.source, check.name }, false),
       function(result)
-        button.active = result.exitCode == 0
-        next_()
+        check.button.active = result.exitCode == 0
+        remaining -= 1
+        if remaining == 0 then
+          onDone()
+        end
       end,
       STATUS_TIMEOUT_MS
     )
   end
-  next_()
 end
 
 local function pollMicMute(onDone)
@@ -226,7 +362,7 @@ local function pollMicMute(onDone)
     onDone()
     return
   end
-  noctalia.runAsync(obsCliArgv({ "input", "is-muted", micInput }, false), function(result)
+  runAsync(obsCliArgv({ "input", "is-muted", micInput }, false), function(result)
     if result.exitCode == 0 then
       snapshot.micMuted = trim(result.stdout) == "enabled"
     end
@@ -235,43 +371,45 @@ local function pollMicMute(onDone)
 end
 
 local function pollVirtualcam(onDone)
-  noctalia.runAsync(obsCliArgv({ "-q", "virtualcam", "status" }, false), function(result)
+  runAsync(obsCliArgv({ "-q", "virtualcam", "status" }, false), function(result)
     snapshot.virtualcam = result.exitCode == 0
-    pollMicMute(onDone)
+    onDone()
   end, STATUS_TIMEOUT_MS)
 end
 
 local function pollStream(onDone)
-  noctalia.runAsync(obsCliArgv({ "-q", "stream", "status" }, false), function(result)
+  runAsync(obsCliArgv({ "-q", "stream", "status" }, false), function(result)
     snapshot.streaming = result.exitCode == 0
-    pollVirtualcam(onDone)
+    onDone()
   end, STATUS_TIMEOUT_MS)
 end
 
 local function pollRecord(onDone)
-  noctalia.runAsync(obsCliArgv({ "-q", "record", "status" }, false), function(result)
+  runAsync(obsCliArgv({ "-q", "record", "status" }, false), function(result)
     snapshot.recording = result.exitCode == 0
-    pollStream(onDone)
+    onDone()
   end, STATUS_TIMEOUT_MS)
 end
 
 local function pollScenes(onDone)
-  noctalia.runAsync(obsCliArgv({ "scene", "list" }, true), function(result)
+  runAsync(obsCliArgv({ "scene", "list" }, true), function(result)
     if result.exitCode ~= 0 then
       onDone()
       return
     end
-    local decoded = noctalia.json.decode(result.stdout or "")
-    if type(decoded) ~= "table" then
+    local ok, decoded = pcall(noctalia.json.decode, result.stdout or "")
+    if not ok or type(decoded) ~= "table" then
       onDone()
       return
     end
     local scenes = {}
     for _, scene in decoded do
-      table.insert(scenes, {
-        name = scene.sceneName,
-        index = tonumber(scene.sceneIndex) or 0,
-      })
+      if type(scene) == "table" and type(scene.sceneName) == "string" then
+        table.insert(scenes, {
+          name = scene.sceneName,
+          index = tonumber(scene.sceneIndex) or 0,
+        })
+      end
     end
     table.sort(scenes, function(a, b) return a.index < b.index end)
     snapshot.scenes = scenes
@@ -279,118 +417,153 @@ local function pollScenes(onDone)
   end, STATUS_TIMEOUT_MS)
 end
 
-local function poll()
+local function poll(forceButtons)
   if polling then return end
   polling = true
 
-  noctalia.runAsync(obsCliArgv({ "scene", "current" }, false), function(result)
-    if result.exitCode ~= 0 then
-      snapshot.connected = false
-      snapshot.currentScene = ""
-      snapshot.scenes = {}
-      snapshot.recording = false
-      snapshot.streaming = false
-      snapshot.virtualcam = false
-      snapshot.micMuted = nil
-      snapshot.previewPath = ""
-      -- obs-cli's own failure output is a full Python traceback (its rich
-      -- ConnectionRefusedError dump, an auth error, ...) -- useful in a log,
-      -- not as panel copy. Keep it out of the UI; log it for debugging and
-      -- always show the same short, friendly reason there instead.
-      local reason = trim(result.stderr)
-      if reason ~= "" then
-        noctalia.log("obs-studio: not reachable: " .. reason)
+  ensurePassword(function()
+    runAsync(obsCliArgv({ "scene", "current" }, false), function(result)
+      if result.exitCode ~= 0 then
+        local wasConnected = snapshot.connected
+        snapshot.connected = false
+        snapshot.currentScene = ""
+        snapshot.scenes = {}
+        snapshot.recording = false
+        snapshot.streaming = false
+        snapshot.virtualcam = false
+        snapshot.micMuted = nil
+        snapshot.previewPath = ""
+        local reason = trim(result.stderr)
+        if reason ~= "" and wasConnected then
+          noctalia.log("obs-studio: not reachable: " .. reason)
+        end
+        snapshot.error = noctalia.tr("panel.not_reachable")
+        syncPollInterval()
+        publish()
+        polling = false
+        return
       end
-      snapshot.error = noctalia.tr("panel.not_reachable")
-      loadCustomButtons()
-      publish()
-      polling = false
-      return
-    end
 
-    local previousScene = snapshot.currentScene
-    local newScene = trim(result.stdout)
-    local sceneChanged = (previousScene ~= "" and previousScene ~= newScene)
-    local needInitialScreenshot = (snapshot.previewPath == "")
+      local previousScene = snapshot.currentScene
+      local newScene = trim(result.stdout)
+      local sceneChanged = (previousScene ~= "" and previousScene ~= newScene)
+      local needInitialScreenshot = (snapshot.previewPath == "")
 
-    snapshot.connected = true
-    snapshot.currentScene = newScene
-    snapshot.error = ""
+      snapshot.connected = true
+      snapshot.currentScene = newScene
+      snapshot.error = ""
+      if fastPollTicksLeft > 0 then
+        fastPollTicksLeft = 0
+      end
+      syncPollInterval()
 
-    pollScenes(function()
-      pollRecord(function()
-        loadCustomButtons()
-        pollButtonStates(function()
+      -- Run independent status queries in parallel; gate panel-only queries
+      -- (scene list, custom button filter states, screenshots) on panelIsOpen.
+      local tasks = { pollRecord, pollStream, pollVirtualcam, pollMicMute }
+      if panelIsOpen then
+        table.insert(tasks, pollScenes)
+        table.insert(tasks, function(done)
+          ensureCustomButtons(forceButtons == true, function()
+            pollButtonStates(done)
+          end)
+        end)
+      end
+
+      local remaining = #tasks
+      local function taskDone()
+        remaining -= 1
+        if remaining == 0 then
           publish()
           polling = false
-          if sceneChanged or needInitialScreenshot then
+          if panelIsOpen and (sceneChanged or needInitialScreenshot) then
             captureScreenshot()
           end
-        end)
-      end)
-    end)
-  end, STATUS_TIMEOUT_MS)
+        end
+      end
+
+      for _, fn in ipairs(tasks) do
+        fn(taskDone)
+      end
+    end, STATUS_TIMEOUT_MS)
+  end)
 end
 
 -- ── Commands ─────────────────────────────────────────────────────────────────
 
--- Split on whitespace into an argv for runAsync -- no shell, so no quoting
--- for a launcher argument with spaces, which is fine for a plain binary name
--- or a `gtk-launch <desktop-entry-id>` pair. Wrapped in a detached
--- `systemd-run --user --scope`: runAsync's own child (and OBS, its
--- descendant either way -- directly if launch_command execs it, or via
--- gtk-launch's fork) would otherwise sit in noctalia.service's own cgroup,
--- which systemd's default KillMode=control-group tears down along with
--- everything in it on every noctalia.service restart (e.g. every
--- `home-manager switch`) -- killing OBS along with it. The transient scope
--- lives outside that cgroup and survives.
+-- Start OBS as a transient user service (no `--scope`) with no callback or
+-- timeout so Noctalia launches it detached, never kills it after a timeout,
+-- and restarts of noctalia.service never tear down OBS's cgroup.
 local function launchArgv()
   local cmd = trim(noctalia.getConfig("launch_command"))
   if cmd == "" then cmd = "obs" end
-  local argv = { "systemd-run", "--user", "--scope", "--collect", "--" }
+  local argv = { "systemd-run", "--user", "--collect", "--" }
   for token in cmd:gmatch("%S+") do
     table.insert(argv, token)
   end
   return argv
 end
 
--- Deliberately not routed through run(): `obs` (unlike gtk-launch) is the
--- real GUI process and blocks for as long as OBS stays open, so chaining
--- poll() onto this callback would wait for OBS to *exit* before ever
--- checking it's up. The next periodic poll (setUpdateInterval below) picks
--- up the new connection once obs-websocket is actually listening instead.
 local function launchObs()
   local argv = launchArgv()
   noctalia.log("obs-studio: launching " .. table.concat(argv, " "))
   fastPollTicksLeft = FAST_POLL_TICKS
-  noctalia.setUpdateInterval(FAST_POLL_MS)
-  noctalia.runAsync(argv, function(result)
-    noctalia.log("obs-studio: launch exit=" .. tostring(result.exitCode) .. " stderr=" .. trim(result.stderr))
-    if result.exitCode ~= 0 then
-      noctalia.notifyError(noctalia.tr("notify.launch_failed_title"), trim(result.stderr))
-    end
-  end, 30000)
+  syncPollInterval()
+  if not noctalia.runAsync(argv) then
+    noctalia.notifyError(noctalia.tr("notify.launch_failed_title"), table.concat(argv, " "))
+  end
 end
 
-local function run(argv, notifyOnError)
-  noctalia.runAsync(argv, function(result)
-    if result.exitCode ~= 0 and notifyOnError then
-      noctalia.notifyError(noctalia.tr("notify.action_failed_title"), trim(result.stderr))
+function onRecordingSavedAction(id, savedPath)
+  if type(savedPath) ~= "string" or savedPath == "" then
+    return
+  end
+  if id == "open" then
+    noctalia.openPath(savedPath)
+  elseif id == "reveal" then
+    noctalia.revealPath(savedPath)
+  end
+end
+
+local function extractSavedPath(stdout)
+  for line in (stdout or ""):gmatch("[^\r\n]+") do
+    local candidate = trim(line):match("(/[%S]+%.%w+)%s*$") or trim(line)
+    if candidate:sub(1, 1) == "/" and noctalia.fileExists(candidate) then
+      return candidate
+    end
+  end
+  return nil
+end
+
+local function run(argv, notifyOnError, onSuccess)
+  runAsync(argv, function(result)
+    if result.exitCode ~= 0 then
+      if notifyOnError then
+        noctalia.notifyError(noctalia.tr("notify.action_failed_title"), trim(result.stderr))
+      end
+    elseif onSuccess then
+      onSuccess(result)
     end
     poll()
-    -- Refresh the preview even when the action did not change the current
-    -- scene (custom buttons, mute, filters, etc.). Scene changes also get a
-    -- second capture from poll() once the new scene name is known.
-    captureScreenshot()
+    if panelIsOpen then
+      captureScreenshot()
+    end
   end, ACTION_TIMEOUT_MS)
+end
+
+local function runObs(subArgs, notifyOnError, onSuccess)
+  ensurePassword(function()
+    run(obsCliArgv(subArgs, false), notifyOnError, onSuccess)
+  end)
 end
 
 local function switchScene(name)
   if type(name) ~= "string" or name == "" then return end
-  run(obsCliArgv({ "scene", "switch", name }, false), true)
+  runObs({ "scene", "switch", name }, true, function()
+    noctalia.osd.show("movie", name)
+  end)
 end
 
-local function stepScene(direction)
+local function stepSceneWithList(direction)
   local scenes = snapshot.scenes
   if #scenes == 0 then return end
   local currentIndex = 1
@@ -404,27 +577,59 @@ local function stepScene(direction)
   switchScene(scenes[nextIndex].name)
 end
 
+local function stepScene(direction)
+  if #snapshot.scenes > 0 then
+    stepSceneWithList(direction)
+    return
+  end
+  ensurePassword(function()
+    pollScenes(function()
+      stepSceneWithList(direction)
+    end)
+  end)
+end
+
 local FILTER_ACTIONS = { toggle = true, enable = true, disable = true }
 
 local function runFilter(source, name, action)
   if type(source) ~= "string" or source == "" or type(name) ~= "string" or name == "" then return end
   if not FILTER_ACTIONS[action] then action = "toggle" end
-  run(obsCliArgv({ "filter", action, source, name }, false), true)
+  runObs({ "filter", action, source, name }, true)
 end
 
 local function toggleMute()
   local micInput = trim(noctalia.getConfig("mic_input_name"))
   if micInput ~= "" then
-    run(obsCliArgv({ "input", "toggle-mute", micInput }, false), true)
+    local nextMuted = not (snapshot.micMuted == true)
+    runObs({ "input", "toggle-mute", micInput }, true, function()
+      noctalia.osd.show(
+        nextMuted and "microphone-off" or "microphone",
+        nextMuted and "OBS mic muted" or "OBS mic unmuted",
+        { inactive = nextMuted }
+      )
+    end)
   else
     noctalia.notifyError(noctalia.tr("notify.mic_input_missing_title"), noctalia.tr("notify.mic_input_missing_message"))
   end
 end
 
+noctalia.state.watch(PANEL_OPEN_KEY, function(open)
+  local isOpen = open == true
+  if isOpen == panelIsOpen then
+    return
+  end
+  panelIsOpen = isOpen
+  if panelIsOpen then
+    poll(false)
+    if snapshot.connected then
+      captureScreenshot()
+    end
+  end
+end)
+
 noctalia.state.watch(COMMAND, function(cmd)
   if type(cmd) ~= "table" then return end
   local action = cmd.action
-  noctalia.log("obs-studio: command action=" .. tostring(action))
 
   if action == "switch_scene" then
     switchScene(cmd.scene)
@@ -433,22 +638,58 @@ noctalia.state.watch(COMMAND, function(cmd)
   elseif action == "prev_scene" then
     stepScene(-1)
   elseif action == "toggle_record" then
-    run(obsCliArgv({ "record", "toggle" }, false), true)
+    local nextRec = not snapshot.recording
+    runObs({ "record", "toggle" }, true, function(result)
+      noctalia.osd.show(
+        "player-record",
+        nextRec and "Recording started" or "Recording stopped",
+        { inactive = not nextRec }
+      )
+      if not nextRec then
+        local savedPath = extractSavedPath(result.stdout)
+        if savedPath then
+          noctalia.notify(noctalia.tr("notify.recording_saved_title"), savedPath, {
+            actions = {
+              { id = "open", label = noctalia.tr("notify.open") },
+              { id = "reveal", label = noctalia.tr("notify.reveal") },
+            },
+            onAction = "onRecordingSavedAction",
+            context = savedPath,
+          })
+        end
+      end
+    end)
   elseif action == "toggle_stream" then
-    run(obsCliArgv({ "stream", "toggle" }, false), true)
+    local nextStream = not snapshot.streaming
+    runObs({ "stream", "toggle" }, true, function()
+      noctalia.osd.show(
+        "broadcast",
+        nextStream and "Stream started" or "Stream stopped",
+        { inactive = not nextStream }
+      )
+    end)
   elseif action == "toggle_virtualcam" then
-    run(obsCliArgv({ "virtualcam", "toggle" }, false), true)
+    local nextVcam = not snapshot.virtualcam
+    runObs({ "virtualcam", "toggle" }, true, function()
+      noctalia.osd.show(
+        "camera",
+        nextVcam and "Virtual camera on" or "Virtual camera off",
+        { inactive = not nextVcam }
+      )
+    end)
   elseif action == "toggle_mute" then
     toggleMute()
   elseif action == "refresh" then
-    poll()
-    captureScreenshot()
+    poll(true)
+    if panelIsOpen and snapshot.connected then
+      captureScreenshot()
+    end
   elseif action == "screenshot" then
     captureScreenshot()
   elseif action == "obs_cmd" then
     launchObs()
   elseif action == "run_obs_cli" and type(cmd.args) == "table" then
-    run(obsCliArgv(cmd.args, false), true)
+    runObs(cmd.args, true)
   elseif action == "run_command" and type(cmd.args) == "table" and #cmd.args > 0 then
     run(cmd.args, true)
   elseif action == "run_filter" then
@@ -458,27 +699,30 @@ end)
 
 function update()
   poll()
-  -- refresh_interval is also the preview cadence once the service has left
-  -- its short post-launch fast-poll window. captureScreenshot() is guarded
-  -- against overlapping requests, so a slow OBS screenshot cannot pile up.
-  if snapshot.connected and fastPollTicksLeft == 0 then
+  if panelIsOpen and snapshot.connected and fastPollTicksLeft == 0 then
     captureScreenshot()
   end
   if fastPollTicksLeft > 0 then
     fastPollTicksLeft -= 1
     if snapshot.connected or fastPollTicksLeft == 0 then
       fastPollTicksLeft = 0
-      noctalia.setUpdateInterval(normalIntervalMs())
+      syncPollInterval()
     end
   end
 end
 
 function onConfigChanged()
-  poll()
+  invalidateCaches()
+  syncPollInterval()
+  poll(true)
 end
 
-noctalia.setUpdateInterval((tonumber(noctalia.getConfig("refresh_interval")) or 5) * 1000)
+function onResume()
+  invalidateCaches()
+  poll(true)
+end
 
-loadCustomButtons()
+syncPollInterval()
+ensureCustomButtons(true)
 publish()
 poll()

@@ -4,31 +4,73 @@
 -- Read-only status plus one real action per peer (toggle its lan-mouse
 -- connection via `lan-mouse cli activate`/`deactivate`), plus one action for
 -- the local service as a whole (start/stop `lan-mouse.service`, with optional
--- command overrides) -- the service owns polling, the panel just renders its
--- state and dispatches commands.
+-- command overrides) -- the service owns polling and command execution, the
+-- panel renders state and dispatches commands with optimistic pending feedback.
 
 local PANEL_PADDING = 14
+local STATUS_KEY = "lan_mouse_status"
+local COMMAND_KEY = "lan_mouse_cmd"
+local ACTION_KEY = "lan_mouse_action"
+local SERVICE_TIMEOUT_MS = 6000
+local PEER_TIMEOUT_MS = 5000
+local SPIN_STEP_MS = 50
+local SPIN_DEG_STEP = 30
 
-local state = noctalia.state.get("lan_mouse_status") or { away = false, peerName = nil, peers = {} }
+local state = noctalia.state.get(STATUS_KEY) or { away = false, peerName = nil, peers = {} }
 local isOpen = false
-local pending = {}
-local stopping = false
-local starting = false
--- Busy feedback: the buttons of whatever is running cycle an hourglass
--- filling up (glyphs cannot be rotated), driven by the panel's frame tick.
-local BUSY_GLYPHS = { "hourglass-empty", "hourglass-low", "hourglass-high", "hourglass" }
-local BUSY_INTERVAL_MS = 200
-local busyFrame = 1
+local commandNonce = 0
+local pendingService = nil -- { targetActive = bool, since = ms, n = nonce }
+local pendingPeers = {} -- [peer.id] = { targetActive = bool, since = ms, n = nonce }
+local busyRotation = 0
 local busyElapsedMs = 0
-local controlService -- forward-declared: header() below closes over it
-local openGui -- forward-declared: header() below closes over it
+
+local render
+local controlService
+local openGui
+
+local function animationsEnabled()
+  return noctalia.getConfig("animations_enabled") ~= false
+end
 
 local function anyBusy()
-  return starting or stopping or next(pending) ~= nil
+  return pendingService ~= nil or next(pendingPeers) ~= nil
+end
+
+local function sendCommand(payload)
+  commandNonce += 1
+  local nonce = noctalia.nowMs() + commandNonce
+  payload.n = nonce
+  noctalia.state.set(COMMAND_KEY, payload)
+  return nonce
 end
 
 local function busyGlyph()
-  return BUSY_GLYPHS[busyFrame]
+  if animationsEnabled() then
+    return ui.glyph({ name = "loader-2", rotation = busyRotation })
+  end
+  return "hourglass"
+end
+
+local function expirePending(now)
+  local changed = false
+  if pendingService and now - pendingService.since >= SERVICE_TIMEOUT_MS then
+    pendingService = nil
+    changed = true
+  end
+  for id, entry in pairs(pendingPeers) do
+    if now - entry.since >= PEER_TIMEOUT_MS then
+      pendingPeers[id] = nil
+      changed = true
+    end
+  end
+  return changed
+end
+
+local function syncTickers()
+  local busy = isOpen and anyBusy()
+  local animated = animationsEnabled()
+  panel.setNeedsFrameTick(busy and animated)
+  panel.setWantsSecondTicks(busy and not animated)
 end
 
 local function statusLabel()
@@ -49,6 +91,8 @@ end
 
 local function header()
   local text, color = statusLabel()
+  local stopping = pendingService ~= nil and pendingService.targetActive == false
+  local starting = pendingService ~= nil and pendingService.targetActive == true
   return ui.row({ gap = 8, align = "center" }, {
     ui.image({ path = "assets/lan-mouse.svg", width = 32, height = 32, fit = "contain" }),
     ui.column({ gap = 1, flexGrow = 1 }, {
@@ -80,64 +124,40 @@ local function header()
     }),
   })
 end
--- Overridable via the `stop_command` setting (a shell command line, same as
--- timewarrior's start_command/stop_command) for anyone who wants the button
--- to do more than a plain `systemctl --user stop`.
-local function commandFor(action)
-  local configured = noctalia.string.trim(noctalia.getConfig(action .. "_command") or "")
-  if configured ~= "" then
-    return configured
-  end
-  return "systemctl --user " .. action .. " lan-mouse.service"
-end
 
 controlService = function()
-  local start = state.serviceActive ~= true
-  if starting or stopping then
+  if pendingService ~= nil then
     return
   end
-  starting = start
-  stopping = not start
+  local start = state.serviceActive ~= true
+  local nonce = sendCommand({ action = "control_service", start = start })
+  pendingService = { targetActive = start, since = noctalia.nowMs(), n = nonce }
+  busyElapsedMs = 0
   render()
-  local action = start and "start" or "stop"
-  noctalia.runAsync(commandFor(action), function(result)
-    starting = false
-    stopping = false
-    if result.exitCode ~= 0 then
-      noctalia.log("lan-mouse " .. action .. " command failed: " .. noctalia.string.trim(result.stderr or ""))
-    end
-    render()
-  end, 5000)
 end
 
 openGui = function()
-  local command = noctalia.string.trim(noctalia.getConfig("gui_command") or "")
-  if command == "" then
-    command = "lan-mouse"
-  end
+  sendCommand({ action = "open_gui" })
   isOpen = false
+  panel.setNeedsFrameTick(false)
+  panel.setWantsSecondTicks(false)
   panel.close()
-  noctalia.runAsync(command, function(result)
-    if result.exitCode ~= 0 then
-      noctalia.log("lan-mouse GUI command failed: " .. noctalia.string.trim(result.stderr or ""))
-    end
-  end, 5000)
 end
 
 local function toggle(peer)
-  if pending[peer.id] then
+  if pendingPeers[peer.id] ~= nil then
     return
   end
-  pending[peer.id] = true
+  local activate = peer.active ~= true
+  local nonce = sendCommand({
+    action = "toggle_peer",
+    peerId = peer.id,
+    peerName = peer.hostname,
+    activate = activate,
+  })
+  pendingPeers[peer.id] = { targetActive = activate, since = noctalia.nowMs(), n = nonce }
+  busyElapsedMs = 0
   render()
-  local action = peer.active and "deactivate" or "activate"
-  noctalia.runAsync({ "lan-mouse", "cli", action, tostring(peer.id) }, function(result)
-    pending[peer.id] = nil
-    if result.exitCode ~= 0 then
-      noctalia.log("lan-mouse cli " .. action .. " " .. peer.id .. " failed: " .. noctalia.string.trim(result.stderr or ""))
-    end
-    render()
-  end, 3000)
 end
 
 local function peerList()
@@ -153,13 +173,20 @@ local function peerList()
     for _, peer in ipairs(peers) do
       local remoteLabel = peer.connected and "Connected" or "Disconnected"
       local remoteColor = peer.connected and "primary" or "on_surface_variant"
-      local peerActive = peer.active == true
-      local peerPending = pending[peer.id] == true
-      local buttonText = peerPending and (peerActive and "Disabling…" or "Enabling…") or nil
+      local pendingEntry = pendingPeers[peer.id]
+      local peerPending = pendingEntry ~= nil
+      local peerActive = peerPending and pendingEntry.targetActive or (peer.active == true)
+      local buttonText = peerPending and (pendingEntry.targetActive and "Enabling…" or "Disabling…") or nil
       if not peerPending and not peerActive then
         buttonText = "Enable"
       end
-      table.insert(rows, ui.column({ gap = 7, padding = 8, fill = "surface_container/0.5", radius = 8 }, {
+      table.insert(rows, ui.column({
+        key = "peer-" .. tostring(peer.id),
+        gap = 7,
+        padding = 8,
+        fill = "surface_container/0.5",
+        radius = 8,
+      }, {
         ui.row({ gap = 8, align = "center" }, {
           ui.glyph({
             name = peerActive and "plug-connected" or "plug",
@@ -189,12 +216,14 @@ local function peerList()
 end
 
 local function stoppedContent()
+  local starting = pendingService ~= nil and pendingService.targetActive == true
+  local busy = pendingService ~= nil
   return ui.column({ gap = 14, paddingV = 8, align = "center", justify = "center" }, {
     ui.button({
       text = starting and "Starting…" or "Start Lan Mouse",
       glyph = starting and busyGlyph() or "player-play",
       variant = "primary",
-      enabled = not starting and not stopping,
+      enabled = not busy,
       onClick = controlService,
     }),
     ui.button({
@@ -212,11 +241,11 @@ local function runningContent()
   })
 end
 
-function render()
+render = function()
   if not isOpen then
     return
   end
-  panel.setNeedsFrameTick(anyBusy())
+  syncTickers()
   panel.render(ui.column({
     gap = 10,
     padding = PANEL_PADDING,
@@ -227,35 +256,91 @@ function render()
     state.serviceActive and runningContent() or stoppedContent(),
   }))
 end
-noctalia.state.watch("lan_mouse_status", function(value)
-  if type(value) == "table" then
-    state = value
+
+noctalia.state.watch(STATUS_KEY, function(value)
+  if type(value) ~= "table" then
+    return
+  end
+  state = value
+  if pendingService and (state.serviceActive == true) == pendingService.targetActive then
+    pendingService = nil
+  end
+  if next(pendingPeers) ~= nil then
+    local byId = {}
+    for _, peer in ipairs(state.peers or {}) do
+      byId[peer.id] = peer
+    end
+    for id, entry in pairs(pendingPeers) do
+      local peer = byId[id]
+      if not peer or (peer.active == true) == entry.targetActive then
+        pendingPeers[id] = nil
+      end
+    end
+  end
+  render()
+end)
+
+noctalia.state.watch(ACTION_KEY, function(value)
+  if type(value) ~= "table" then
+    return
+  end
+  local changed = false
+  if value.action == "control_service" and pendingService and value.n == pendingService.n and not value.ok then
+    pendingService = nil
+    changed = true
+  elseif value.action == "toggle_peer" and value.peerId ~= nil then
+    local entry = pendingPeers[value.peerId]
+    if entry and value.n == entry.n and not value.ok then
+      pendingPeers[value.peerId] = nil
+      changed = true
+    end
+  end
+  if changed then
     render()
   end
 end)
 
 function onOpen(_context)
   isOpen = true
-  state = noctalia.state.get("lan_mouse_status") or state
+  state = noctalia.state.get(STATUS_KEY) or state
+  expirePending(noctalia.nowMs())
   render()
 end
 
 function onClose()
   isOpen = false
   panel.setNeedsFrameTick(false)
+  panel.setWantsSecondTicks(false)
 end
 
-function onFrameTick(deltaMs)
+function onConfigChanged()
+  render()
+end
+
+function update()
   if not isOpen or not anyBusy() then
-    panel.setNeedsFrameTick(false)
+    panel.setWantsSecondTicks(false)
     return
   end
-  busyElapsedMs += tonumber(deltaMs) or BUSY_INTERVAL_MS
-  if busyElapsedMs >= BUSY_INTERVAL_MS then
-    busyElapsedMs = busyElapsedMs % BUSY_INTERVAL_MS
-    busyFrame = busyFrame % #BUSY_GLYPHS + 1
+  if expirePending(noctalia.nowMs()) then
     render()
   end
 end
 
-render()
+function onFrameTick(deltaMs)
+  if not isOpen or not anyBusy() or not animationsEnabled() then
+    syncTickers()
+    return
+  end
+  local expired = expirePending(noctalia.nowMs())
+  if not anyBusy() then
+    render()
+    return
+  end
+  busyElapsedMs += tonumber(deltaMs) or SPIN_STEP_MS
+  if busyElapsedMs >= SPIN_STEP_MS or expired then
+    busyElapsedMs = busyElapsedMs % SPIN_STEP_MS
+    busyRotation = (busyRotation + SPIN_DEG_STEP) % 360
+    render()
+  end
+end

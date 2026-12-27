@@ -6,13 +6,11 @@
 
 local state = noctalia.state.get("lan_mouse_status") or { serviceActive = false, away = false, peerName = nil, peers = {} }
 
-local IDLE_TICK_MS = 5000
-
 local function render()
   barWidget.setVisible(true)
   local active = state.serviceActive == true
   local away = state.away == true
-  local showLabel = noctalia.getConfig("show_label") ~= false
+  local showLabel = noctalia.getConfig("show_label") == true
   local iconColor = "on_surface_variant"
   if active then
     iconColor = away and (noctalia.getConfig("icon_color") or "primary") or "on_surface"
@@ -47,6 +45,7 @@ local function render()
   end
   barWidget.setTooltip(tooltip)
 end
+
 noctalia.state.watch("lan_mouse_status", function(val)
   if type(val) == "table" then
     state = val
@@ -54,9 +53,8 @@ noctalia.state.watch("lan_mouse_status", function(val)
   end
 end)
 
-render()
-
-function update()
-  noctalia.setUpdateInterval(IDLE_TICK_MS)
+function onConfigChanged()
   render()
 end
+
+render()
