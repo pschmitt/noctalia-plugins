@@ -148,7 +148,7 @@ def build_ha_ai_usage_response() -> dict:
 
 
 def format_ha_status_tsv(tmpl: str) -> str:
-    """Return 23-column TSV rows matching plugins/ha/service.luau parseStatusResponse."""
+    """Return 30-column TSV rows matching plugins/ha/service.luau parseStatusResponse."""
     now_ts = int(time.time()) - 900
     lines = []
     for eid, ent in HA_ENTITIES.items():
@@ -187,6 +187,13 @@ def format_ha_status_tsv(tmpl: str) -> str:
             str(attrs.get("min_color_temp_kelvin", "")),
             str(attrs.get("max_color_temp_kelvin", "")),
             str(unit),
+            str(attrs.get("temperature", "")),
+            str(attrs.get("current_temperature", "")),
+            str(attrs.get("min_temp", "")),
+            str(attrs.get("max_temp", "")),
+            str(attrs.get("target_temp_step", "")),
+            str(attrs.get("hvac_action", "")),
+            str(attrs.get("device_class", "")) if eid.startswith("cover.") else "",
         ]
         lines.append("\t".join(fields))
     return "\n".join(lines) + ("\n" if lines else "")
@@ -294,6 +301,26 @@ HA_ENTITIES: dict[str, dict] = {
 }
 
 
+def apply_ha_service(service: str, data: dict) -> None:
+    """Let the demo entities follow the few services the panel's widgets call."""
+    print(f"service {service} {json.dumps(data, sort_keys=True)}", flush=True)
+    ent = HA_ENTITIES.get(str(data.get("entity_id")))
+    if ent is None:
+        return
+    attrs = ent["attributes"]
+    if service == "homeassistant/toggle":
+        is_off = ent["state"] == "off"
+        ent["state"] = ("heat" if data["entity_id"].startswith("climate.") else "on") if is_off else "off"
+    elif service == "light/turn_on" and "brightness" in data:
+        ent["state"] = "on" if data["brightness"] > 0 else "off"
+        attrs["brightness"] = data["brightness"]
+    elif service == "climate/set_temperature":
+        attrs["temperature"] = data["temperature"]
+    elif service == "cover/set_cover_position":
+        attrs["current_position"] = data["position"]
+        ent["state"] = "open" if data["position"] > 0 else "closed"
+
+
 class HAMockHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:
         return
@@ -398,11 +425,15 @@ class HAMockHandler(BaseHTTPRequestHandler):
                 self._send_text(json.dumps(build_ha_ai_usage_response()))
                 return
 
-            # ha plugin status template (23-column TSV)
+            # ha plugin status template (30-column TSV)
             self._send_text(format_ha_status_tsv(tmpl))
             return
 
         if path.startswith("/api/services/"):
+            try:
+                apply_ha_service(path.removeprefix("/api/services/"), json.loads(raw or "{}"))
+            except json.JSONDecodeError:
+                pass
             self._send_json([])
             return
 

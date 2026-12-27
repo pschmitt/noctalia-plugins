@@ -1,6 +1,6 @@
 id = "pschmitt/ha"
 name = "Home Assistant"
-version = "0.14.0"
+version = "0.15.0"
 plugin_api = 63
 author = "pschmitt"
 license = "GPL-3.0-only"
@@ -193,6 +193,13 @@ type = "bool"
 label_key = "settings.panel_hide_edit_button.label"
 description_key = "settings.panel_hide_edit_button.description"
 default = false
+
+[[setting]]
+key = "panel_widgets"
+type = "bool"
+label_key = "settings.panel_widgets.label"
+description_key = "settings.panel_widgets.description"
+default = true
 
 [[setting]]
 key = "panel_show_search"

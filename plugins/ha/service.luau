@@ -478,6 +478,26 @@ local function quoteJinja(value)
   return "'" .. tostring(value):gsub("\\", "\\\\"):gsub("'", "\\'") .. "'"
 end
 
+-- Attributes only the panel's heating and blinds widgets need. They are
+-- queried for those domains alone; every other row gets empty columns.
+local WIDGET_ATTRIBUTES = {
+  climate = { "temperature", "current_temperature", "min_temp", "max_temp", "target_temp_step", "hvac_action" },
+  cover = { "device_class" },
+}
+local WIDGET_COLUMNS = { "temperature", "current_temperature", "min_temp", "max_temp", "target_temp_step", "hvac_action", "device_class" }
+
+local function widgetColumns(id)
+  local wanted = {}
+  for _, attribute in ipairs(WIDGET_ATTRIBUTES[shared.domainOf(id)] or {}) do wanted[attribute] = true end
+  local columns = {}
+  for index, attribute in ipairs(WIDGET_COLUMNS) do
+    columns[index] = wanted[attribute]
+      and ("\t{{ state_attr(id,'" .. attribute .. "') if state_attr(id,'" .. attribute .. "') is not none else '' }}")
+      or "\t"
+  end
+  return table.concat(columns)
+end
+
 local function statusTemplate(ids)
   local quoted = {}
   for _, id in ipairs(ids) do
@@ -500,7 +520,8 @@ local function statusTemplate(ids)
       .. "{{ (state_attr(id,'friendly_name') or id) | replace('\\t',' ') | replace('\\n',' ') }}\t"
       .. "{{ (" .. displayExpression .. ") | string | replace('\\t',' ') | replace('\\n',' ') }}\t"
       .. "{{ state_attr(id,'brightness') or '' }}\t{{ state_attr(id,'percentage') or '' }}\t"
-      .. "{{ state_attr(id,'current_position') or '' }}\t{{ state_attr(id,'volume_level') or '' }}\t"
+      -- 0 is a real position (closed), so `or ''` would lose it.
+      .. "{{ state_attr(id,'current_position') if state_attr(id,'current_position') is not none else '' }}\t{{ state_attr(id,'volume_level') or '' }}\t"
       .. "{{ state_attr(id,'is_volume_muted') or '' }}\t"
       .. "{{ (state_attr(id,'media_title') or '') | string | replace('\\t',' ') | replace('\\n',' ') }}\t"
       .. "{{ (state_attr(id,'media_artist') or '') | string | replace('\\t',' ') | replace('\\n',' ') }}\t"
@@ -515,7 +536,8 @@ local function statusTemplate(ids)
       .. "{{ state_attr(id,'color_temp_kelvin') or '' }}\t"
       .. "{{ state_attr(id,'min_color_temp_kelvin') or '' }}\t"
       .. "{{ state_attr(id,'max_color_temp_kelvin') or '' }}\t"
-      .. "{{ (state_attr(id,'unit_of_measurement') or '') | string | replace('\\t',' ') | replace('\\n',' ') }}\n{% endif %}"
+      .. "{{ (state_attr(id,'unit_of_measurement') or '') | string | replace('\\t',' ') | replace('\\n',' ') }}"
+      .. widgetColumns(id) .. "\n{% endif %}"
   end
   return "{% for id in " .. list .. " %}" .. table.concat(rows) .. "{% endfor %}"
 end
@@ -540,7 +562,7 @@ end
 local function parseStatusResponse(body)
   local rows = {}
   for line in tostring(body or ""):gmatch("[^\n]+") do
-    local f = splitFields(line, 23)
+    local f = splitFields(line, 23 + #WIDGET_COLUMNS)
     local id = f[1]
     if id and id ~= "" then
       local oscillating
@@ -571,6 +593,13 @@ local function parseStatusResponse(body)
         min_color_temp_kelvin = f[21] ~= "" and tonumber(f[21]) or nil,
         max_color_temp_kelvin = f[22] ~= "" and tonumber(f[22]) or nil,
         unit_of_measurement = f[23] ~= "" and f[23] or nil,
+        temperature = tonumber(f[24]),
+        current_temperature = tonumber(f[25]),
+        min_temp = tonumber(f[26]),
+        max_temp = tonumber(f[27]),
+        target_temp_step = tonumber(f[28]),
+        hvac_action = f[29] ~= "" and f[29] or nil,
+        device_class = f[30] ~= "" and f[30] or nil,
       }
     end
   end
@@ -895,6 +924,12 @@ local function setFanDirection(entityId, direction)
   direction = tostring(direction or ""):lower()
   if direction ~= "forward" and direction ~= "reverse" then return end
   callService("fan", "set_direction", entityId, { direction = direction })
+end
+
+local function setClimateTemperature(entityId, temperature)
+  local value = tonumber(temperature)
+  if value == nil then return end
+  callService("climate", "set_temperature", entityId, { temperature = value })
 end
 
 local LOCK_SERVICES = { lock = "lock", unlock = "unlock", open = "open" }
@@ -1865,6 +1900,8 @@ noctalia.state.watch("ha.command", function(command)
     setLightColor(command.entity_id, command.color)
   elseif command.action == "set_color_temperature" then
     setLightColorTemperature(command.entity_id, command.value)
+  elseif command.action == "set_temperature" then
+    setClimateTemperature(command.entity_id, command.value)
   elseif command.action == "set_percentage" then
     setFanPercentage(command.entity_id, command.value)
   elseif command.action == "oscillate" then

@@ -1,6 +1,8 @@
 --!nonstrict
 
 local shared = require("./shared.luau")
+local widgets = require("./widgets.luau")
+local levels = require("./levels.luau")
 
 local panelOpen = false
 local view = "list" -- "list" | "browse" | "details"
@@ -166,6 +168,7 @@ local function applyStatus(status)
   errorMessage = type(status.error) == "string" and status.error or ""
   lastRefreshedAt = status.refreshed_at
   reconcilePendingFromEntities(entities)
+  levels.reconcile(entities)
 end
 
 applyLayout(noctalia.state.get("ha.layout"))
@@ -212,6 +215,7 @@ end
 local function needsFrameTick()
   if not panelOpen then return false end
   return renderPending
+    or levels.hasDelayed()
     or panelAnimationActive()
     or pendingSearchQuery ~= nil
     or (hasPendingActions() and animationsEnabled())
@@ -219,7 +223,9 @@ end
 
 local function syncPanelTicks()
   panel.setNeedsFrameTick(needsFrameTick())
-  panel.setWantsSecondTicks(panelOpen and hasPendingActions() and not animationsEnabled())
+  panel.setWantsSecondTicks(panelOpen and (
+    (hasPendingActions() and not animationsEnabled()) or levels.any() or levels.coverIsMoving(entities)
+  ))
 end
 
 local function requestRender()
@@ -239,6 +245,11 @@ local function sendCommand(command)
   command.n = tostring(noctalia.nowMs()) .. "-" .. tostring(commandSerial)
   noctalia.state.set("ha.command", command)
 end
+
+levels.setup(sendCommand, function()
+  syncPanelTicks()
+  requestRender()
+end)
 
 local function beginPending(entity, opts)
   if type(entity) ~= "table" or type(entity.entity_id) ~= "string" then return end
@@ -859,6 +870,27 @@ local function lockButtons(entity, includeOpen, onRightClick)
   return ui.row({ gap = 2 }, buttons)
 end
 
+-- Compact target temperature control for the plain card and the details view.
+local function climateButtons(entity, onRightClick)
+  local target = levels.climateTarget(entity)
+  if target == nil or not shared.isOn(entity.state) then return nil end
+  local function button(glyph, tooltip, direction)
+    return ui.button({
+      glyph = glyph,
+      variant = "ghost",
+      controlSize = "sm",
+      tooltip = tooltip,
+      onClick = function() levels.stepClimate(entity, direction) end,
+      onRightClick = onRightClick,
+    })
+  end
+  return ui.row({ gap = 2, align = "center" }, {
+    button("minus", "Cooler", -1),
+    ui.label({ text = widgets.formatTemperature(target), width = 44, fontSize = 13, fontWeight = "semibold", textAlign = "center" }),
+    button("plus", "Warmer", 1),
+  })
+end
+
 local function mediaVolumeSlider(entity)
   local pct = entity.volume_level and math.floor(entity.volume_level * 100 + 0.5) or 0
   return previewSlider(entity, pct, function(target)
@@ -940,6 +972,10 @@ local function detailsEntity()
     percentage = attributes.percentage,
     oscillating = attributes.oscillating,
     direction = attributes.direction,
+    temperature = attributes.temperature,
+    min_temp = attributes.min_temp,
+    max_temp = attributes.max_temp,
+    target_temp_step = attributes.target_temp_step,
     supported_features = attributes.supported_features,
     panel_controls = panelControls[id] or domainControls[shared.domainOf(id)],
     position = attributes.current_position,
@@ -986,6 +1022,9 @@ local function detailToggleButtons(entity, domain)
   if domain == "fan" then
     local oscillationButton = fanOscillationButton(entity)
     if oscillationButton then buttons[#buttons + 1] = oscillationButton end
+  elseif domain == "climate" then
+    local temperature = climateButtons(entity)
+    if temperature then buttons[#buttons + 1] = temperature end
   end
   buttons[#buttons + 1] = entityToggle(entity)
   return ui.row({ gap = 2, align = "center" }, buttons)
@@ -1823,6 +1862,9 @@ local function entityRow(entity, isOther, isSelected)
     if domain == "fan" then
       local oscillationButton = fanOscillationButton(entity, openContextMenu)
       if oscillationButton then header[#header + 1] = oscillationButton end
+    elseif domain == "climate" then
+      local temperature = climateButtons(entity, openContextMenu)
+      if temperature then header[#header + 1] = temperature end
     end
     header[#header + 1] = entityToggle(entity)
   end
@@ -1883,6 +1925,56 @@ local function entityRow(entity, isOther, isSelected)
   end
   if not editMode then cardStyle.onClick = function() openDetails(entity.entity_id) end end
   return ui.column(cardStyle, rows)
+end
+
+local function entityWidget(entity, width, isSelected)
+  local entityId = entity.entity_id
+  local domain = shared.domainOf(entityId)
+  local pending = pendingActions[entityId]
+  local on = shared.isOn(entity.state)
+  if pending and pending.checked ~= nil then on = pending.checked end
+  local ctx = {
+    key = entityCardKey(entityId),
+    selected = isSelected,
+    on = on,
+    busyGlyph = pending ~= nil and pendingGlyph() or nil,
+    openDetails = function() openDetails(entityId) end,
+    openMenu = function() openEntityContextMenu(entity, false) end,
+    toggle = function()
+      beginPending(entity, { checked = not on, action = "toggle" })
+      sendCommand({ action = "toggle", entity_id = entityId })
+    end,
+  }
+  if domain == "light" then
+    local actual = shared.isOn(entity.state) and brightnessPercent(entity) or 0
+    levels.rememberBrightness(entityId, actual)
+    -- Turning on restores the previous brightness; show that until HA answers.
+    if pending and pending.checked == true and actual == 0 then actual = levels.rememberedBrightness(entityId) end
+    ctx.level = levels.value(entityId, actual)
+    if levels.has(entityId) then ctx.on = ctx.level > 0 end
+    ctx.slider = levels.slider(entityId, ctx.level, {
+      instant = true,
+      command = function(value) return { action = "set_brightness", entity_id = entityId, value = (value / 100) * 255 } end,
+      read = function(row) return shared.isOn(row.state) and brightnessPercent(row) or 0 end,
+    })
+    return widgets.light(entity, width, ctx)
+  elseif domain == "climate" then
+    ctx.target = levels.climateTarget(entity)
+    ctx.step = function(direction) levels.stepClimate(entity, direction) end
+    return widgets.climate(entity, width, ctx)
+  end
+  ctx.position = levels.value(entityId, tonumber(entity.position))
+  ctx.slider = levels.slider(entityId, ctx.position, {
+    instant = false,
+    command = function(value) return { action = "set_cover_position", entity_id = entityId, value = value } end,
+    read = function(row) return row.position end,
+  })
+  ctx.command = function(command)
+    levels.clear(entityId)
+    beginPending(entity, { action = "cover:" .. command })
+    sendCommand({ action = "cover", entity_id = entityId, command = command })
+  end
+  return widgets.cover(entity, width, ctx)
 end
 
 local function otherEntityRow(row, isSelected)
@@ -1989,24 +2081,27 @@ local function listView()
       }
 
       local sectionRows, sectionShown = {}, {}
-      for _, id in ipairs(matchingEntities) do
-        if editMode then sectionRows[#sectionRows + 1] = entityDropZone(index, id) end
-        local isSelected = false
-        if not collapsed then
-          local itemIndex = #currentVisible + 1
-          isSelected = not editMode and selectedItemIndex == itemIndex
-          currentVisible[itemIndex] = {
-            type = "entity",
-            entityId = id,
-            scrollKey = entityCardKey(id),
-            sectionKey = key,
-            sectionIndex = index,
-          }
-        end
-        sectionRows[#sectionRows + 1] = entityRow(rowFor(id), false, isSelected)
+      local function register(id)
         localMatchCount += 1
         sectionShown[id] = true
         shown[id] = true
+        if collapsed then return false end
+        local itemIndex = #currentVisible + 1
+        currentVisible[itemIndex] = {
+          type = "entity",
+          entityId = id,
+          scrollKey = entityCardKey(id),
+          sectionKey = key,
+          sectionIndex = index,
+        }
+        return not editMode and selectedItemIndex == itemIndex
+      end
+      local tileIds, cardIds = {}, matchingEntities
+      if not editMode and not searchActive then tileIds, cardIds = widgets.split(matchingEntities, rowFor) end
+      for _, row in ipairs(widgets.rows(tileIds, rowFor, entityWidget, register)) do sectionRows[#sectionRows + 1] = row end
+      for _, id in ipairs(cardIds) do
+        if editMode then sectionRows[#sectionRows + 1] = entityDropZone(index, id) end
+        sectionRows[#sectionRows + 1] = entityRow(rowFor(id), false, register(id))
       end
       if editMode then sectionRows[#sectionRows + 1] = entityDropZone(index) end
       local sectionHeader
@@ -2136,12 +2231,17 @@ local function listView()
         shown[id] = true
       end
     end
-    for _, id in ipairs(ungrouped) do
-      if editMode then content[#content + 1] = entityDropZone(0, id) end
+    local function registerUngrouped(id)
       local itemIndex = #currentVisible + 1
-      local isSelected = not editMode and selectedItemIndex == itemIndex
       currentVisible[itemIndex] = { type = "entity", entityId = id, scrollKey = entityCardKey(id) }
-      content[#content + 1] = entityRow(rowFor(id), false, isSelected)
+      return not editMode and selectedItemIndex == itemIndex
+    end
+    local tileIds, cardIds = {}, ungrouped
+    if not editMode and not searchActive then tileIds, cardIds = widgets.split(ungrouped, rowFor) end
+    for _, row in ipairs(widgets.rows(tileIds, rowFor, entityWidget, registerUngrouped)) do content[#content + 1] = row end
+    for _, id in ipairs(cardIds) do
+      if editMode then content[#content + 1] = entityDropZone(0, id) end
+      content[#content + 1] = entityRow(rowFor(id), false, registerUngrouped(id))
     end
     if editMode then content[#content + 1] = entityDropZone(0) end
     for index, section in ipairs(sections) do
@@ -2656,6 +2756,9 @@ end
 
 function onClose()
   panelOpen = false
+  -- A step made just before closing still counts.
+  levels.sendDelayed(true)
+  levels.clearAll()
   renderPending = false
   focusListSearch = false
   focusBrowseSearch = false
@@ -2684,7 +2787,10 @@ end
 
 function update()
   if not panelOpen then return end
-  if expirePendingActions() then
+  levels.refreshMovingCovers(entities)
+  local hadLevels = levels.any()
+  levels.reconcile(nil)
+  if expirePendingActions() or (hadLevels and not levels.any()) then
     render()
   else
     syncPanelTicks()
@@ -2709,6 +2815,8 @@ function onFrameTick(deltaMs)
       shouldRender = true
     end
   end
+
+  levels.sendDelayed(false)
 
   if expirePendingActions() then
     shouldRender = true

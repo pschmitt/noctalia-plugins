@@ -1,0 +1,245 @@
+--!nonstrict
+
+-- Optimistic numeric values (brightness, blind position, target temperature)
+-- by key. `drag` is the value under the pointer; `value` is what was asked
+-- for and stays on screen until Home Assistant reports it or the timeout
+-- fires. `sendAt` delays the command so quick repeated steps become one call.
+
+local widgets = require("./widgets.luau")
+
+local M = {}
+
+local TIMEOUT_MS = 5000
+local STEP_DELAY_MS = 500
+-- The slider reports a wheel step or arrow key as a change that ends at once,
+-- while a press on the same spot takes longer to be released.
+local INSTANT_CHANGE_MS = 15
+local INSTANT_CHANGE_MAX = widgets.LEVEL_STEP * 2
+
+local levels = {}
+local sendCommand = function(_command) end
+local changed = function() end
+
+-- send(command) passes a command to the service, onChange() schedules a render.
+function M.setup(send, onChange)
+  sendCommand = send
+  changed = onChange
+end
+
+function M.any()
+  return next(levels) ~= nil
+end
+
+function M.has(key)
+  return levels[key] ~= nil
+end
+
+function M.clear(key)
+  levels[key] = nil
+end
+
+function M.clearAll()
+  levels = {}
+end
+
+function M.hasDelayed()
+  for _, level in pairs(levels) do
+    if level.sendAt ~= nil then return true end
+  end
+  return false
+end
+
+local function sendLevel(level)
+  level.sendAt = nil
+  level.since = noctalia.nowMs()
+  sendCommand(level.command)
+end
+
+function M.sendDelayed(force)
+  local now = noctalia.nowMs()
+  for _, level in pairs(levels) do
+    if level.sendAt ~= nil and (force or now >= level.sendAt) then sendLevel(level) end
+  end
+end
+
+-- Drops values that Home Assistant confirmed or that timed out. Without rows
+-- it only expires old ones.
+function M.reconcile(rows)
+  if next(levels) == nil then return end
+  local now = noctalia.nowMs()
+  local byId = {}
+  for _, row in ipairs(rows or {}) do byId[row.entity_id] = row end
+  for key, level in pairs(levels) do
+    if level.value ~= nil and level.drag == nil and level.sendAt == nil then
+      local row = byId[level.entityId]
+      local actual = row and tonumber(level.read(row))
+      if now - level.since >= TIMEOUT_MS or (actual ~= nil and math.abs(actual - level.value) <= level.tolerance) then
+        levels[key] = nil
+      end
+    end
+  end
+end
+
+function M.value(key, actual)
+  local level = levels[key]
+  if level == nil then return actual end
+  if level.drag ~= nil then return level.drag end
+  if level.value ~= nil then return level.value end
+  return actual
+end
+
+-- spec: entityId, value, command, read(row), tolerance
+local function hold(key, spec, delayMs)
+  spec.since = noctalia.nowMs()
+  levels[key] = spec
+  if delayMs > 0 then
+    spec.sendAt = spec.since + delayMs
+  else
+    sendLevel(spec)
+  end
+  changed()
+end
+
+-- What each slider was last given. The host reports a value that a render sets
+-- through onChange too, and when renders lag behind quick wheel steps such an
+-- echo would look like a drag that never ends. So the value stays as it is
+-- while a level exists, and the host leaves the slider to the pointer. `at` is
+-- where the slider itself stands.
+local sliders = {}
+local ECHO_MS = 300
+
+local function sliderValue(entityId, rounded)
+  local slider = sliders[entityId]
+  if slider == nil then
+    slider = { value = rounded, at = rounded, nudge = 0, setAt = 0 }
+    sliders[entityId] = slider
+  elseif levels[entityId] == nil then
+    if slider.value ~= rounded then
+      slider.previous = slider.value
+      slider.setAt = noctalia.nowMs()
+      slider.value = rounded
+      slider.at = rounded
+    end
+    -- The host only applies a changed value, so an unchanged one needs a nudge
+    -- (smaller than a step) to bring a moved slider back.
+    if slider.touched then
+      slider.touched = false
+      slider.at = rounded
+      slider.nudge = 0.001 - slider.nudge
+    end
+  end
+  return slider
+end
+
+-- Value and handlers for a widget's upright slider. opts: command(value),
+-- read(row) and `instant`, which says whether wheel steps and arrow keys
+-- count: they dim a lamp, but must not move a blind when someone only wanted
+-- to scroll.
+function M.slider(entityId, shown, opts)
+  local rounded = widgets.roundLevel(shown)
+  local slider = sliderValue(entityId, rounded)
+  return {
+    value = slider.value + slider.nudge,
+    onChange = function(nextValue)
+      local value = widgets.roundLevel(nextValue)
+      local level = levels[entityId]
+      if level == nil then
+        if value == slider.value then return end
+        if value == slider.previous and noctalia.nowMs() - slider.setAt < ECHO_MS then return end
+        level = {}
+        levels[entityId] = level
+      end
+      slider.touched = true
+      if level.drag == nil then
+        level.dragSince = noctalia.nowMs()
+        level.dragFrom = slider.at
+      end
+      slider.at = value
+      level.drag = value
+      changed()
+    end,
+    onDragEnd = function()
+      local level = levels[entityId]
+      if level == nil or level.drag == nil then return end
+      local value = level.drag
+      local instant = noctalia.nowMs() - level.dragSince < INSTANT_CHANGE_MS
+        and math.abs(value - level.dragFrom) <= INSTANT_CHANGE_MAX
+      if instant and not opts.instant then
+        level.drag = nil
+        if level.value == nil then levels[entityId] = nil end
+        changed()
+        return
+      end
+      hold(entityId, {
+        entityId = entityId,
+        value = value,
+        command = opts.command(value),
+        read = opts.read,
+        tolerance = 3,
+      }, instant and STEP_DELAY_MS or 0)
+    end,
+  }
+end
+
+function M.climateTarget(entity)
+  return M.value(entity.entity_id .. ":temperature", tonumber(entity.temperature))
+end
+
+function M.stepClimate(entity, direction)
+  local target = M.climateTarget(entity)
+  if target == nil then return end
+  local step = tonumber(entity.target_temp_step) or 0.5
+  if step <= 0 then step = 0.5 end
+  target = math.floor(target / step + direction + 0.5) * step
+  target = math.max(tonumber(entity.min_temp) or 7, math.min(tonumber(entity.max_temp) or 35, target))
+  hold(entity.entity_id .. ":temperature", {
+    entityId = entity.entity_id,
+    value = target,
+    command = { action = "set_temperature", entity_id = entity.entity_id, value = target },
+    read = function(row) return row.temperature end,
+    tolerance = 0.05,
+  }, STEP_DELAY_MS)
+end
+
+-- Position of moving covers is polled faster than the normal status interval.
+local COVER_REFRESH_MS = 2000
+local lastCoverRefreshAt = 0
+local coverSource = nil
+local coverMoving = false
+
+-- Memoized per entities table identity.
+function M.coverIsMoving(entities)
+  if coverSource ~= entities then
+    coverSource = entities
+    coverMoving = false
+    for _, entity in ipairs(entities) do
+      if (entity.state == "opening" or entity.state == "closing") and entity.entity_id:find("cover.", 1, true) == 1 then
+        coverMoving = true
+        break
+      end
+    end
+  end
+  return coverMoving
+end
+
+function M.refreshMovingCovers(entities)
+  if not M.coverIsMoving(entities) then return end
+  local now = noctalia.nowMs()
+  if now - lastCoverRefreshAt < COVER_REFRESH_MS then return end
+  lastCoverRefreshAt = now
+  sendCommand({ action = "refresh" })
+end
+
+-- Home Assistant clears the brightness of a light that is off, and restores
+-- it when the light turns on.
+local lastBrightness = {}
+
+function M.rememberBrightness(entityId, percent)
+  if percent > 0 then lastBrightness[entityId] = percent end
+end
+
+function M.rememberedBrightness(entityId)
+  return lastBrightness[entityId] or 100
+end
+
+return M
