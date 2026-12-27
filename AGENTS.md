@@ -102,6 +102,23 @@ line is the canary: check for it after every change (see Verification).
 - A glyph name must exist in Noctalia's tabler font
   (`share/noctalia/assets/fonts/tabler.json`).
 
+## Screenshots and private data
+
+This repository is public. A committed image stays in the git history and on
+GitHub even after it is replaced; one real screenshot already forced a history
+rewrite.
+
+- **Only commit images made by `nix run .#screenshots`.** It uses mocked data.
+  Never commit, crop or blur a screenshot of a real desktop, and never commit
+  output of `nix run .#live-test`.
+- Mocked data must be invented: generic names, and addresses from the
+  documentation ranges (`192.0.2.0/24`, `2001:db8::/32`, `example.com`). Do not
+  copy real network names, IP addresses, host or device names, entity names,
+  tracked hours or account names into the mocks, tests or READMEs.
+- Look at every new or changed image at full size before committing it.
+- If private data was committed, say so at once. Before it is pushed, amend the
+  commit; after that, replacing the file is not enough.
+
 ## Verification
 
 Static checks are the floor, not the finish:
