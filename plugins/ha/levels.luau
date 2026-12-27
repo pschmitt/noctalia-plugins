@@ -138,7 +138,8 @@ end
 -- to scroll.
 -- A widget can set `tapBelow` and `onTap` on the result: a short press that
 -- starts below that value and does not move is then a tap (on the icon drawn
--- there), while a drag may still start at the same place.
+-- there), while a drag may still start at the same place. With `tapAnywhere`
+-- every press that does not move is a tap, however long it takes.
 function M.slider(entityId, shown, opts)
   local rounded = widgets.roundLevel(shown)
   local slider = sliderValue(entityId, rounded)
@@ -165,7 +166,7 @@ function M.slider(entityId, shown, opts)
         level.dragSince = noctalia.nowMs()
         level.dragFrom = slider.at
         level.pressedAt = value
-        level.maybeTap = handle.tapBelow ~= nil and value <= handle.tapBelow
+        level.maybeTap = handle.tapAnywhere or (handle.tapBelow ~= nil and value <= handle.tapBelow)
       elseif math.abs(value - level.pressedAt) > widgets.LEVEL_STEP then
         level.maybeTap = false
       end
@@ -176,8 +177,9 @@ function M.slider(entityId, shown, opts)
     onDragEnd = function()
       local level = levels[entityId]
       if level == nil or level.drag == nil then
-        -- Pressed exactly where the slider already stood.
-        if handle.tapBelow ~= nil and slider.at > 0 and slider.at <= handle.tapBelow then handle.onTap() end
+        -- Pressed exactly where the slider already stood. (The host does not
+        -- report wheel steps past either end, so this is no wheel.)
+        if handle.tapAnywhere or (handle.tapBelow ~= nil and slider.at > 0 and slider.at <= handle.tapBelow) then handle.onTap() end
         return
       end
       local value = level.drag
@@ -187,7 +189,7 @@ function M.slider(entityId, shown, opts)
         release(level)
         return
       end
-      if level.maybeTap and not instant and noctalia.nowMs() - level.dragSince < TAP_MS then
+      if level.maybeTap and not instant and (handle.tapAnywhere or noctalia.nowMs() - level.dragSince < TAP_MS) then
         release(level)
         handle.onTap()
         return

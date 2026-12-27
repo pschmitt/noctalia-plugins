@@ -27,6 +27,9 @@ local SOFT_TEXT = "on_surface/0.78"
 -- and "lg" is the tallest named control size.
 local SLIDER_INSET = 2
 local SLIDER_HEIGHT = 44
+-- The host gives every slider this length whatever its width prop says, so the
+-- wanted length is reached by scaling.
+local SLIDER_LENGTH = 180
 M.LEVEL_STEP = 5
 
 -- Compact mode draws slim tiles that are dragged sideways. rows() updates it.
@@ -115,10 +118,10 @@ end
 
 -- An invisible slider over the given area: upright (up is more) or lying down.
 local function dragArea(area, slider, upright)
-  local length = (upright and area.height or area.width) + SLIDER_INSET * 2
+  local length = upright and area.height or area.width
   return {
     id = "slider",
-    x = area.x + (area.width - length) / 2,
+    x = area.x + (area.width - SLIDER_LENGTH) / 2,
     y = area.y + (area.height - SLIDER_HEIGHT) / 2,
     height = SLIDER_HEIGHT,
     build = ui.slider,
@@ -127,10 +130,11 @@ local function dragArea(area, slider, upright)
       max = 100,
       step = M.LEVEL_STEP,
       value = slider.value,
-      width = length,
+      width = SLIDER_LENGTH,
       controlSize = "lg",
       opacity = 0,
       rotation = upright and -90 or 0,
+      scaleX = length / (SLIDER_LENGTH - SLIDER_INSET * 2),
       scaleY = (upright and area.width or area.height) / SLIDER_HEIGHT,
       onChange = slider.onChange,
       onDragEnd = slider.onDragEnd,
@@ -472,30 +476,35 @@ function M.cover(entity, width, ctx)
 
   if compact then
     addView(layers, 6, 6, 40, 40, 9, 40 * (100 - position) / 100)
-    -- Two buttons on the right without position support, else one.
-    local textWidth = width - 54 - ((draggable or unavailable or moving) and 34 or 64)
+    local textWidth = width - 54 - 36
     layers[#layers + 1] = text("name", 54, 8, textWidth, 18, { text = entity.name or entity.entity_id, fontSize = 13, fontWeight = "semibold", color = "on_surface" })
     layers[#layers + 1] = text("value", 54, 26, textWidth, 18, { text = value, fontSize = 12, fontWeight = "medium", color = SOFT_TEXT })
+    local toggle = command(position > 0 and "close" or "open")
     if draggable then
-      -- A tap on the picture opens or closes, a drag may start there too.
-      ctx.slider.tapBelow = 46 / width * 100
-      ctx.slider.onTap = command(position > 0 and "close" or "open")
-      layers[#layers + 1] = dragArea({ x = 0, y = 0, width = width, height = COMPACT_HEIGHT }, ctx.slider, false)
+      -- Pulled up and down anywhere on the tile. A click toggles.
+      ctx.slider.tapAnywhere = true
+      ctx.slider.onTap = toggle
+      layers[#layers + 1] = dragArea({ x = 0, y = 0, width = width - 36, height = COMPACT_HEIGHT }, ctx.slider, true)
+    elseif unavailable then
+      layers[#layers + 1] = clickArea("details", 0, 0, width - 36, COMPACT_HEIGHT, "Details", ctx.openDetails)
     else
-      layers[#layers + 1] = clickArea("details", 0, 0, width - 64, COMPACT_HEIGHT, "Details", ctx.openDetails)
+      layers[#layers + 1] = clickArea("details", 0, 0, width - 36, COMPACT_HEIGHT, position > 0 and "Close" or "Open", toggle)
     end
-    local function action(x, glyph, tooltip, name)
-      layers[#layers + 1] = icon(name, x, 11, glyph, "on_surface")
-      layers[#layers + 1] = iconButton(name, x, 11, { tooltip = tooltip, onClick = command(name), onRightClick = ctx.openMenu })
+    local function action(y, buttonHeight, glyph, tooltip, name)
+      layers[#layers + 1] = icon(name, width - 34, y + (buttonHeight - ICON_SIZE) / 2, glyph, "on_surface")
+      local button = iconButton(name, width - 34, y, { tooltip = tooltip, onClick = command(name), onRightClick = ctx.openMenu })
+      button.height = buttonHeight
+      button.props.height = buttonHeight
+      layers[#layers + 1] = button
     end
-    if moving then
-      action(width - 34, "player-stop", "Stop", "stop")
-    elseif draggable or unavailable then
+    if unavailable then
       layers[#layers + 1] = icon("menu", width - 32, 11, "dots-vertical", "on_surface")
       layers[#layers + 1] = menuButton(width - 32, 11, ctx)
+    elseif moving then
+      action(11, ICON_SIZE, "player-stop", "Stop", "stop")
     else
-      action(width - 64, "chevron-up", "Open", "open")
-      action(width - 34, "chevron-down", "Close", "close")
+      action(2, 24, "chevron-up", "Open (right-click for menu)", "open")
+      action(26, 24, "chevron-down", "Close (right-click for menu)", "close")
     end
     return tile(width, ctx, layers)
   end

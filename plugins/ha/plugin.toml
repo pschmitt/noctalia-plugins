@@ -1,6 +1,6 @@
 id = "pschmitt/ha"
 name = "Home Assistant"
-version = "0.17.1"
+version = "0.18.0"
 plugin_api = 63
 author = "pschmitt"
 license = "GPL-3.0-only"
