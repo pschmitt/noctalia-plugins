@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import re
 import os
 import signal
 import socket
@@ -193,7 +194,7 @@ def format_ha_status_tsv(tmpl: str) -> str:
             str(attrs.get("max_temp", "")),
             str(attrs.get("target_temp_step", "")),
             str(attrs.get("hvac_action", "")),
-            str(attrs.get("device_class", "")) if eid.startswith("cover.") else "",
+            str(attrs.get("device_class", "")) if eid.startswith(("cover.", "sensor.", "binary_sensor.")) else "",
         ]
         lines.append("\t".join(fields))
     return "\n".join(lines) + ("\n" if lines else "")
@@ -300,6 +301,33 @@ HA_ENTITIES: dict[str, dict] = {
 }
 
 
+# Entities that Home Assistant knows but the demo panel does not show.
+HA_OTHER_ENTITIES = [
+    ("light.office_shelf", "off", "Office Shelf", {"icon": "mdi:lightbulb"}),
+    ("scene.office_focus", "unknown", "Office Focus", {}),
+    ("script.office_goodbye", "off", "Office Goodbye", {}),
+    ("automation.office_lights_off", "on", "Office lights off when empty", {}),
+    ("binary_sensor.office_window", "off", "Office Window", {"device_class": "window"}),
+    ("binary_sensor.office_motion", "on", "Office Motion", {"device_class": "motion"}),
+    ("sensor.office_humidity", "41", "Office Humidity", {"device_class": "humidity", "unit_of_measurement": "%"}),
+    ("sensor.office_printer_energy", "1.2", "Office Printer Energy", {"device_class": "energy", "unit_of_measurement": "kWh"}),
+    ("cover.garage", "closed", "Garage", {"device_class": "garage", "current_position": 0}),
+]
+
+
+def format_ha_search_tsv(tmpl: str) -> str:
+    """Return the 8-column rows of plugins/ha/service.luau's entitySearchTemplate."""
+    match = re.search(r"set needle = '(.*?)' -%}", tmpl)
+    terms = re.split(r"[ ._-]+", match.group(1).strip()) if match else []
+    known = [(e["entity_id"], e["state"], e["attributes"].get("friendly_name", ""), e["attributes"]) for e in HA_ENTITIES.values()]
+    lines = []
+    for eid, state, name, attrs in known + HA_OTHER_ENTITIES:
+        if all(term in f"{eid} {name} {state}".lower() for term in terms):
+            keys = ("current_position", "unit_of_measurement", "device_class", "icon", "brightness")
+            lines.append("\t".join([eid, str(state), name] + [str(attrs.get(key, "")) for key in keys]))
+    return "\n".join(lines)
+
+
 def apply_ha_service(service: str, data: dict) -> None:
     """Let the demo entities follow the few services the panel's widgets call."""
     print(f"service {service} {json.dumps(data, sort_keys=True)}", flush=True)
@@ -318,6 +346,8 @@ def apply_ha_service(service: str, data: dict) -> None:
     elif service == "cover/set_cover_position":
         attrs["current_position"] = data["position"]
         ent["state"] = "open" if data["position"] > 0 else "closed"
+    elif service.endswith(("/turn_on", "/turn_off")):
+        ent["state"] = service.rsplit("_", 1)[1]
     elif service in ("lock/lock", "lock/unlock"):
         ent["state"] = service.split("/")[1] + "ed"
 
@@ -370,6 +400,8 @@ class HAMockHandler(BaseHTTPRequestHandler):
             eid = path[len("/api/states/"):]
             if eid in HA_ENTITIES:
                 self._send_json(HA_ENTITIES[eid])
+            elif other := next((e for e in HA_OTHER_ENTITIES if e[0] == eid), None):
+                self._send_json({"entity_id": eid, "state": other[1], "attributes": {"friendly_name": other[2], **other[3]}})
             else:
                 self._send_json({"message": "Entity not found."}, status=404)
             return
@@ -424,6 +456,11 @@ class HAMockHandler(BaseHTTPRequestHandler):
             # ha-ai-usage discovery template
             if "hass_claude_usage" in tmpl or "openai_usage_monitor" in tmpl or "live_entries" in tmpl:
                 self._send_text(json.dumps(build_ha_ai_usage_response()))
+                return
+
+            # ha plugin live search template
+            if "set needle = " in tmpl:
+                self._send_text(format_ha_search_tsv(tmpl))
                 return
 
             # ha plugin status template (30-column TSV)

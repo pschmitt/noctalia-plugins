@@ -85,6 +85,7 @@ function M.glyphFor(domain, override, state)
   end
   if domain == "light" then return M.isOn(state) and "bulb" or "bulb-off" end
   if domain == "fan" then return M.isOn(state) and "propeller" or "propeller-off" end
+  if domain == "lock" and (state == "unlocked" or state == "open") then return "lock-open" end
   return DOMAIN_GLYPHS[domain] or "smart-home"
 end
 

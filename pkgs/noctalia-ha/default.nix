@@ -21,6 +21,8 @@ stdenvNoCC.mkDerivation {
       ../../plugins/ha/levels.luau
       ../../plugins/ha/widgets.luau
       ../../plugins/ha/overview.luau
+      ../../plugins/ha/search.luau
+      ../../plugins/ha/launcher.luau
       ../../plugins/ha/search-related.py
       ../../plugins/ha/translations
       ../../plugins/ha/assets
@@ -39,7 +41,7 @@ stdenvNoCC.mkDerivation {
     dest=$out/share/noctalia-plugins/ha
     mkdir -p "$dest"
 
-    cp plugin.toml README.md bar.luau panel.luau service.luau shared.luau layout.luau levels.luau widgets.luau overview.luau "$dest"/
+    cp plugin.toml README.md bar.luau panel.luau service.luau shared.luau layout.luau levels.luau widgets.luau overview.luau search.luau launcher.luau "$dest"/
     cp -r translations assets "$dest"/
     install -Dm755 search-related.py "$dest"/search-related.py
 

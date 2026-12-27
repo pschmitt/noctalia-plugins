@@ -499,6 +499,8 @@ end
 local WIDGET_ATTRIBUTES = {
   climate = { "temperature", "current_temperature", "min_temp", "max_temp", "target_temp_step", "hvac_action" },
   cover = { "device_class" },
+  sensor = { "device_class" },
+  binary_sensor = { "device_class" },
 }
 local WIDGET_COLUMNS = { "temperature", "current_temperature", "min_temp", "max_temp", "target_temp_step", "hvac_action", "device_class" }
 
@@ -1265,7 +1267,7 @@ local function entitySearchTemplate(query)
     .. "{% endif -%}"
     .. "{% endfor -%}"
     .. "{% if (terms | length == 0) or match.ok or (needle in eid) or (needle in name_lower) -%}"
-    .. "{% set row = s.entity_id ~ '\t' ~ s.state ~ '\t' ~ (name | replace('\t',' ') | replace('\n',' ')) ~ '\t' ~ (state_attr(s.entity_id,'current_position') or '') ~ '\t' ~ ((state_attr(s.entity_id,'unit_of_measurement') or '') | string | replace('\t',' ') | replace('\n',' ')) -%}"
+    .. "{% set row = s.entity_id ~ '\t' ~ s.state ~ '\t' ~ (name | replace('\t',' ') | replace('\n',' ')) ~ '\t' ~ (s.attributes.get('current_position', '') if s.attributes.get('current_position') is not none else '') ~ '\t' ~ ((state_attr(s.entity_id,'unit_of_measurement') or '') | string | replace('\t',' ') | replace('\n',' ')) ~ '\t' ~ (s.attributes.get('device_class') or '') ~ '\t' ~ (s.attributes.get('icon') or '') ~ '\t' ~ (s.attributes.get('brightness') or '') -%}"
     .. "{% if actionable -%}{% set ns.act = ns.act + [row] -%}{% else -%}{% set ns.other = ns.other + [row] -%}{% endif -%}"
     .. "{% endif -%}"
     .. "{% endif -%}"
@@ -1452,7 +1454,7 @@ local function searchEntities(query)
 
       local rows = {}
       for line in tostring(response.body or ""):gmatch("[^\n]+") do
-        local f = splitFields(line, 5)
+        local f = splitFields(line, 8)
         local id = f[1]
         if id and id ~= "" then
           rows[#rows + 1] = {
@@ -1461,6 +1463,9 @@ local function searchEntities(query)
             name = (f[3] ~= "" and f[3] or id),
             position = f[4] ~= "" and tonumber(f[4]) or nil,
             unit_of_measurement = f[5] ~= "" and f[5] or nil,
+            device_class = f[6] ~= "" and f[6] or nil,
+            icon = f[7] ~= "" and f[7] or nil,
+            brightness = f[8] ~= "" and tonumber(f[8]) or nil,
           }
         end
       end
@@ -1908,10 +1913,14 @@ local function noteUse(entityId)
   if dir then noctalia.writeFile(dir .. "/" .. RECENT_SECTION_FILE, section.name) end
 end
 
-noctalia.state.watch("ha.command", function(command)
+local function runCommand(command)
   if type(command) ~= "table" then return end
   if overview.USE_ACTIONS[command.action] then noteUse(command.entity_id) end
-  if command.action == "refresh" then
+  if command.action == "batch" then
+    for _, entry in ipairs(command.commands or {}) do
+      if type(entry) == "table" and entry.action ~= "batch" then runCommand(entry) end
+    end
+  elseif command.action == "refresh" then
     refresh()
   elseif command.action == "search" then
     searchEntities(command.query)
@@ -2023,7 +2032,9 @@ noctalia.state.watch("ha.command", function(command)
     noctalia.state.set("ha.history_loading", false)
     noctalia.setUpdateInterval(intervalMs())
   end
-end)
+end
+
+noctalia.state.watch("ha.command", runCommand)
 
 intervalMs = function()
   local seconds = tonumber(shared.config("refresh_interval", 30)) or 30

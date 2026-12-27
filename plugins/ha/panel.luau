@@ -82,7 +82,6 @@ local animationAngle = 0
 local animationElapsedMs = 0
 local ANIMATION_STEP_DEG = 20
 local ANIMATION_STEP_MS = 55
-local OTHER_RESULT_LIMIT = 25
 
 -- Optimistic / pending state per entity_id until HA confirms or timeout fires.
 local PENDING_TIMEOUT_MS = 5000
@@ -341,8 +340,12 @@ end
 local function handleSelectOrOpen()
   if view ~= "list" or editMode then return end
   local selected = selectedItemIndex ~= nil and visibleItems[selectedItemIndex] or nil
+  if selected == nil and visibleItems[1] and visibleItems[1].run then selected = visibleItems[1] end
   if selected then
-    if selected.type == "section" then
+    if selected.run then
+      selected.run()
+      return
+    elseif selected.type == "section" then
       local isCollapsed = collapsedSections[selected.key]
       if isCollapsed == nil then isCollapsed = widgets.overview.startsCollapsed(selected.section) end
       collapsedSections[selected.key] = not isCollapsed
@@ -442,9 +445,9 @@ local function searchDomainToken(domain, onClick)
   })
 end
 
-local function searchBox(query, focusRevision, focus, onChange, onDomainClick, onSubmit)
+local function searchBox(query, focusRevision, focus, onChange, onDomainClick, onSubmit, onClear)
   local domain, remainder = splitSearchDomain(query)
-  local children = {}
+  local children = { ui.glyph({ name = "search", size = 15, color = "on_surface_variant" }) }
   if domain then
     children[#children + 1] = searchDomainToken(domain, onDomainClick)
   end
@@ -458,6 +461,9 @@ local function searchBox(query, focusRevision, focus, onChange, onDomainClick, o
     onChange = onChange,
     onSubmit = onSubmit,
   })
+  if onClear and query ~= "" then
+    children[#children + 1] = ui.button({ glyph = "x", variant = "ghost", controlSize = "sm", tooltip = "Clear search", onClick = onClear })
+  end
   return ui.row({
     align = "center",
     gap = 6,
@@ -1979,18 +1985,6 @@ local function entityWidget(entity, width, isSelected)
   return widgets.cover(entity, width, ctx)
 end
 
-local function otherEntityRow(row, isSelected)
-  local live = liveSearchEntities[row.entity_id] or row
-  return entityRow({
-    entity_id = row.entity_id,
-    name = live.name or row.name or row.entity_id,
-    state = live.state,
-    display_state = live.state or "Not configured",
-    position = live.position,
-    unit_of_measurement = live.unit_of_measurement or row.unit_of_measurement,
-  }, true, isSelected)
-end
-
 local function listView()
   local content = {}
   local currentVisible = {}
@@ -2005,7 +1999,8 @@ local function listView()
       focusListSearch,
       "onEntitySearchChange",
       "onEntitySearchDomainClick",
-      "onEntitySearchSubmit"
+      "onEntitySearchSubmit",
+      "onEntitySearchClear"
     )
   end
   if showSearch and not searchAtBottom then content[#content + 1] = entitySearch() end
@@ -2015,6 +2010,41 @@ local function listView()
       color = "on_surface_variant",
       fontSize = 12,
     })
+  elseif searchActive and not editMode then
+    local nodes, count = widgets.search.view(shared.trim(listSearchText), { rows = entities, sections = sections, live = liveSearchResults }, {
+      selectedIndex = selectedItemIndex,
+      register = function(entry)
+        currentVisible[#currentVisible + 1] = entry
+        return #currentVisible
+      end,
+      render = requestRender,
+      busyGlyph = function(id) return pendingActions[id] ~= nil and pendingGlyph() or nil end,
+      openDetails = openDetails,
+      openMenu = openEntityContextMenu,
+      send = sendCommand,
+      act = function(item, primary)
+        if item.configured then
+          beginPending(item.row, { checked = primary.checked, action = "toggle" })
+        elseif primary.checked ~= nil then
+          item.row.state = primary.checked and "on" or "off"
+        end
+        sendCommand(primary.command)
+        requestRender()
+      end,
+      goToRoom = function(index)
+        widgets.overview.setRecentSection(sections[index].name)
+        collapsedSections[tostring(index) .. ":" .. tostring(sections[index].name)] = false
+        onEntitySearchClear()
+      end,
+    })
+    for _, node in ipairs(nodes) do content[#content + 1] = node end
+    if entitySearchError ~= "" then
+      content[#content + 1] = ui.label({ text = "Other entities unavailable: " .. entitySearchError, color = "error", fontSize = 11 })
+    elseif entitySearchLoading or pendingSearchQuery ~= nil then
+      content[#content + 1] = ui.label({ text = "Searching other entities…", color = "on_surface_variant", fontSize = 12 })
+    elseif count == 0 then
+      content[#content + 1] = ui.label({ text = "No matching entities.", color = "on_surface_variant", fontSize = 12 })
+    end
   else
     local byId, shown = {}, {}
     for _, entity in ipairs(entities) do byId[entity.entity_id] = entity end
@@ -2275,50 +2305,7 @@ local function listView()
     end
     if editMode then content[#content + 1] = sectionDropZone(#sections + 1) end
 
-    local otherRows = {}
-    local otherMatchCount = 0
-    if searchActive and not editMode then
-      local configured = configuredSet()
-      if liveSearchResults ~= nil then
-        -- Score ALL candidates before sorting and slicing to OTHER_RESULT_LIMIT.
-        local scoredRows = {}
-        for _, row in ipairs(liveSearchResults) do
-          if not configured[row.entity_id] then
-            otherMatchCount += 1
-            scoredRows[#scoredRows + 1] = {
-              row = row,
-              rank = shared.actionabilityRank(row.entity_id),
-              score = shared.matchScore(row.entity_id, row.name, nil, row.state, pq) or 0,
-            }
-          end
-        end
-        table.sort(scoredRows, function(a, b)
-          if a.rank ~= b.rank then return a.rank < b.rank end
-          if a.score ~= b.score then return a.score > b.score end
-          return a.row.entity_id < b.row.entity_id
-        end)
-        for i = 1, math.min(#scoredRows, OTHER_RESULT_LIMIT) do
-          otherRows[i] = scoredRows[i].row
-        end
-      end
-      if #otherRows > 0 then
-        content[#content + 1] = ui.label({ text = "Other", fontSize = 12, fontWeight = "semibold", color = "on_surface_variant" })
-        for _, row in ipairs(otherRows) do
-          local itemIndex = #currentVisible + 1
-          local isSelected = not editMode and selectedItemIndex == itemIndex
-          currentVisible[itemIndex] = { type = "entity", entityId = row.entity_id, scrollKey = entityCardKey(row.entity_id) }
-          content[#content + 1] = otherEntityRow(row, isSelected)
-        end
-        if otherMatchCount > #otherRows then
-          content[#content + 1] = ui.label({ text = "Showing the first " .. tostring(#otherRows) .. " of " .. tostring(otherMatchCount) .. " matches.", color = "on_surface_variant", fontSize = 11 })
-        end
-      elseif entitySearchLoading or pendingSearchQuery ~= nil then
-        content[#content + 1] = ui.label({ text = "Searching other entities…", color = "on_surface_variant", fontSize = 12 })
-      elseif entitySearchError ~= "" and localMatchCount == 0 then
-        content[#content + 1] = ui.label({ text = "Other entities unavailable: " .. entitySearchError, color = "error", fontSize = 11 })
-      end
-    end
-    if searchActive and localMatchCount == 0 and #otherRows == 0 and not entitySearchLoading and pendingSearchQuery == nil and entitySearchError == "" then
+    if searchActive and localMatchCount == 0 then
       content[#content + 1] = ui.label({ text = "No matching entities.", color = "on_surface_variant", fontSize = 12 })
     end
   end
@@ -2614,7 +2601,7 @@ noctalia.state.watch("ha.status", function(value)
 end)
 
 noctalia.state.watch("ha.entity_search_result", function(value)
-  if type(value) ~= "table" or value.query ~= shared.trim(listSearchText) then return end
+  if type(value) ~= "table" or value.query ~= widgets.search.liveQuery(listSearchText) then return end
   liveSearchEntities = {}
   local results = {}
   for _, row in ipairs(value.rows or {}) do
@@ -2751,7 +2738,7 @@ function onOpen()
     listSearchFocusRevision += 1
     liveSearchEntities = {}
     if shared.trim(listSearchText) ~= "" then
-      sendCommand({ action = "search", query = listSearchText })
+      sendCommand({ action = "search", query = widgets.search.liveQuery(listSearchText) })
     end
   else
     listSearchText = ""
@@ -2766,6 +2753,17 @@ function onOpen()
   editingSectionIndex = nil
   addingSection = false
   addingSectionDraft = ""
+  widgets.search.reset()
+  -- The launcher asks for an entity right before it opens the panel.
+  local wanted = noctalia.state.get("ha.open_entity")
+  if type(wanted) == "table" and type(wanted.entity_id) == "string" and noctalia.nowMs() - (tonumber(wanted.at) or 0) < 5000 then
+    noctalia.state.set("ha.open_entity", {})
+    view = "details"
+    detailsHistory = {}
+    selectedItemIndex = nil
+    focusListSearch = false
+    restoredDetailsEntityId = wanted.entity_id
+  end
   if restoredDetailsEntityId then
     detailsEntityId = restoredDetailsEntityId
     details = {}
@@ -2984,7 +2982,7 @@ function onEntitySearchChange(value)
     searchDebounceMs = 0
     sendCommand({ action = "search", query = "" })
   else
-    pendingSearchQuery = listSearchText
+    pendingSearchQuery = widgets.search.liveQuery(listSearchText)
     searchDebounceMs = SEARCH_DEBOUNCE_MS
   end
   requestRender()
@@ -2996,6 +2994,14 @@ function onSearchDomainClick()
   browseSearchFocusRevision += 1
   focusBrowseSearch = true
   requestRender()
+end
+
+function onEntitySearchClear()
+  widgets.search.reset()
+  selectedItemIndex = nil
+  listSearchFocusRevision += 1
+  onEntitySearchChange("")
+  focusListSearch = true
 end
 
 function onEntitySearchDomainClick()
@@ -3010,7 +3016,7 @@ function onEntitySearchDomainClick()
     searchDebounceMs = 0
     sendCommand({ action = "search", query = "" })
   else
-    pendingSearchQuery = listSearchText
+    pendingSearchQuery = widgets.search.liveQuery(listSearchText)
     searchDebounceMs = SEARCH_DEBOUNCE_MS
   end
   requestRender()
@@ -3023,6 +3029,9 @@ function onEntitySearchSubmit(_value)
     searchDebounceMs = 0
     sendCommand({ action = "search", query = q })
   end
+  -- Enter may come before the last keystroke was drawn: without this it would
+  -- run the results of the text before it.
+  if renderPending then render() end
   handleSelectOrOpen()
 end
 
