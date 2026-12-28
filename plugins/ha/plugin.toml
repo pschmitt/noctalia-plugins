@@ -1,6 +1,6 @@
 id = "pschmitt/ha"
 name = "Home Assistant"
-version = "0.21.0"
+version = "0.22.0"
 plugin_api = 63
 author = "pschmitt"
 license = "GPL-3.0-only"
@@ -243,6 +243,13 @@ key = "panel_recent_first"
 type = "bool"
 label_key = "settings.panel_recent_first.label"
 description_key = "settings.panel_recent_first.description"
+default = true
+
+[[setting]]
+key = "panel_habits"
+type = "bool"
+label_key = "settings.panel_habits.label"
+description_key = "settings.panel_habits.description"
 default = true
 
 [[setting]]

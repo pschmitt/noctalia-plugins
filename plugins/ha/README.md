@@ -57,7 +57,8 @@ The panel header shows the real Home Assistant mark, a small connection status l
   - Color-capable **lights** show a **Color** button beside their on/off toggle in the list (opening Noctalia's native color picker) and an inline color picker with swatches inside the details view.
   - **fan** gets a propeller/propeller-off entity icon, a plain toggle, and an oscillation toggle whenever Home Assistant reports the `oscillating` attribute; it also gets a speed slider under the row whenever it's on and Home Assistant reports a percentage (i.e. it supports speed control).
   - **lock** gets one state-aware Lock or Unlock button in the entity list. The details view adds the same state-aware button plus an **Open door** button only when Home Assistant reports the lock's optional unlatch capability.
-  - **camera** shows an automatically refreshed snapshot in its details view. Noctalia's image widget accepts local files rather than remote streams, so the plugin downloads Home Assistant's tokenized camera proxy image while the details view is open. A small external-link button at the preview's lower-right edge opens the authenticated MJPEG stream in `mpv`, or in `vlc` through `curl` when `mpv` is unavailable.
+  - **camera** shows its live picture in the details view and in the [popup](#popups), see [Live cameras](#live-cameras).
+  - **Habits**: the panel suggests what you usually do around this time, or right after what you just did, see [Habits](#habits).
   - The details view includes the last 24 hours of Home Assistant Activity (the Logbook), showing the newest 50 entries for that entity in a compact timeline grouped by day.
   - Numeric **sensors** (as well as numbers, counters, and any entity with a numeric state) display an interactive 24-hour history line graph in their details view, with current, min, and max values, unit of measurement, and hover/pointer inspection.
   - Sliders only call Home Assistant once dragging ends, not on every intermediate value, so dragging never floods it with requests.
@@ -67,15 +68,16 @@ The panel header shows the real Home Assistant mark, a small connection status l
 
 ### Popups
 
-| Lamp | Blinds | Appliance |
-| --- | --- | --- |
-| ![Popup with a lamp that fills up to its brightness, and color swatches.](./screenshots/popup-lamp.png) | ![Popup with a window whose blinds are partly down.](./screenshots/popup-blinds.png) | ![Popup with the time a washer has left.](./screenshots/popup-washer.png) |
+| Lamp | Blinds | Appliance | Camera |
+| --- | --- | --- | --- |
+| ![Popup with a lamp that fills up to its brightness, and color swatches.](./screenshots/popup-lamp.png) | ![Popup with a window whose blinds are partly down.](./screenshots/popup-blinds.png) | ![Popup with the time a washer has left.](./screenshots/popup-washer.png) | ![Popup with the live picture of a front door camera.](./screenshots/popup-camera.png) |
 
 Click an entity's icon or progress in the bar to open a small popup with only its controls. Click it again to close it, or another icon to switch.
 
 - **Lights**: pull the lamp up and down to dim it, and pick a white tone or a color.
 - **Window coverings, thermostats**: the large widgets of the panel. Coverings also get buttons for a few positions (their `favorite_positions`, when set).
 - **Fans, media players, locks, switches**: their main controls. Sensors show their value.
+- **Cameras**: the live picture.
 - **Appliances** (bar items with `widget: progress`): the time left, when it will be done, and the entities listed under `details`.
 
 Icons at the bottom switch to the other devices of the same section, and the ⋮ button opens the details in the panel. **Bar: Popup per icon** turns the popups off, and the click action **Open control entity popup** opens the one of the `bar_target` entity from anywhere on the widget. A key binding can open any of them: `noctalia msg panel-open pschmitt/ha:flyout light.desk_lamp`.
@@ -93,6 +95,32 @@ bar:
     state_format: short_duration
     details: [sensor.washer_temperature, sensor.washer_energy]
 ```
+
+### Live cameras
+
+The picture starts with Home Assistant's picture stream, which often has only one picture a second, and switches to the camera's video (up to 15 pictures a second) a few seconds later when it has one. The video runs a few seconds behind. There is no sound. Nothing is loaded while no camera is on screen.
+
+An `attention` rule can show a camera, for example while somebody is at the door:
+
+```yaml
+attention:
+  - entity_id: binary_sensor.front_door_person
+    state: on
+    message: Someone is at the door
+    camera: camera.front_door
+```
+
+This needs Python 3 and `ffmpeg`; the Nix package brings both.
+
+### Habits
+
+The panel can suggest what you usually do, such as closing the blinds in the evening or turning on a lamp after you close them. A suggestion appears at the top of the panel, at most two at a time, and only when it would change something. Nothing ever runs by itself.
+
+- It learns from Home Assistant's logbook, from changes made by the user your token belongs to. Automations and wall switches do not count.
+- It looks at the lights, covers, switches, fans and input booleans of your layout. Something is a habit when you did it on at least 4 days, and on at least 60% of all days, weekdays or weekends, within the same 90 minutes. Two things belong together when they were at most 10 minutes apart at least 60% of the time, on at least 4 days.
+- Home Assistant forgets after about 10 days, so the plugin keeps its own list for 8 weeks in `habits.json` in its data directory. Expect the first suggestions after one or two weeks.
+- The × hides a suggestion for today, and for good after the third time. Right-click it to hide it for good right away. Delete `habits-hidden.json` in the data directory to get hidden suggestions back.
+- **Panel: Suggest habits** turns it off.
 
 ### Launcher
 
@@ -293,10 +321,9 @@ include play/pause, mute, power, and a volume slider, while lights, fans, and
 covers expose their corresponding controls. Read-only entities only show
 their details.
 
-Camera previews use Home Assistant's `entity_picture` camera-proxy URL and
-refresh with the details page. This is a live snapshot preview rather than a
-native MJPEG/WebRTC stream; the current Noctalia UI API does not embed remote
-stream content directly.
+Cameras show their live picture there. Until the first one arrives, you see
+Home Assistant's latest snapshot. **Open in player** plays the stream in `mpv`,
+or in VLC.
 
 Media-player cards additionally show play/pause, mute, power, and volume
 controls. The power button uses Home Assistant's generic toggle service. The

@@ -10,18 +10,23 @@ Serves realistic, privacy-safe demo data for:
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime
+import functools
+import hashlib
 import json
 import re
 import os
 import signal
 import socket
+import struct
+import subprocess
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 
 def utc_iso(delta_seconds: float) -> str:
@@ -150,7 +155,7 @@ def build_ha_ai_usage_response() -> dict:
 
 def format_ha_status_tsv(tmpl: str) -> str:
     """Return 30-column TSV rows matching plugins/ha/service.luau parseStatusResponse."""
-    now_ts = int(time.time()) - 900
+    now_ts = int(time.time())
     lines = []
     for eid, ent in HA_ENTITIES.items():
         if eid not in tmpl:
@@ -179,7 +184,7 @@ def format_ha_status_tsv(tmpl: str) -> str:
             str(rgb[0]),
             str(rgb[1]),
             str(rgb[2]),
-            str(now_ts),
+            str(now_ts - ent.get("age", 900)),
             osc,
             str(attrs.get("supported_features", "")),
             str(attrs.get("icon", "")),
@@ -201,6 +206,11 @@ def format_ha_status_tsv(tmpl: str) -> str:
 
 
 HA_ENTITIES: dict[str, dict] = {
+    "camera.front_door": {
+        "entity_id": "camera.front_door",
+        "state": "idle",
+        "attributes": {"friendly_name": "Front Door Camera"},
+    },
     "light.office_desk": {
         "entity_id": "light.office_desk",
         "state": "on",
@@ -256,6 +266,7 @@ HA_ENTITIES: dict[str, dict] = {
     "cover.office_blinds": {
         "entity_id": "cover.office_blinds",
         "state": "open",
+        "age": 8 * 3600,
         "attributes": {
             "friendly_name": "Office Blinds",
             "current_position": 75,
@@ -379,6 +390,41 @@ def apply_ha_service(service: str, data: dict) -> None:
         ent["state"] = service.split("/")[1] + "ed"
 
 
+DEMO_USER = "0123456789abcdef0123456789abcdef"
+
+
+def demo_habit_log(start: str, end: str) -> list:
+    """The blinds were closed around this time of day on every one of the last days."""
+    first = datetime.datetime.fromisoformat(start)
+    last = datetime.datetime.fromisoformat(end)
+    rows = []
+    for days in range(1, 12):
+        moment = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days, minutes=days % 4)
+        if first <= moment < last:
+            rows.append({"when": moment.isoformat(), "entity_id": "cover.office_blinds", "state": "closed", "context_user_id": DEMO_USER})
+    return rows
+
+
+@functools.lru_cache(maxsize=None)
+def camera_frame(step: int) -> bytes:
+    """A drawn front door in the evening; the cat moves a little."""
+    cat = 402 + step * 14
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360">
+    <defs><linearGradient id="w" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5b6478"/><stop offset="1" stop-color="#2c3242"/></linearGradient>
+    <radialGradient id="l" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#ffd58a" stop-opacity="0.75"/><stop offset="1" stop-color="#ffd58a" stop-opacity="0"/></radialGradient></defs>
+    <rect width="640" height="360" fill="url(#w)"/><rect y="286" width="640" height="74" fill="#23262f"/>
+    <path d="M190 286h260l40 74H150z" fill="#4a4d57"/>
+    <rect x="232" y="62" width="150" height="226" rx="4" fill="#1d2027"/><rect x="242" y="72" width="130" height="216" rx="3" fill="#7a3f33"/>
+    <rect x="258" y="90" width="42" height="66" rx="2" fill="#5f2f27"/><rect x="314" y="90" width="42" height="66" rx="2" fill="#5f2f27"/>
+    <rect x="258" y="174" width="42" height="92" rx="2" fill="#5f2f27"/><rect x="314" y="174" width="42" height="92" rx="2" fill="#5f2f27"/>
+    <circle cx="360" cy="186" r="5" fill="#e0b465"/><rect x="246" y="290" width="122" height="14" rx="3" fill="#8a7350"/>
+    <rect x="414" y="104" width="16" height="30" rx="4" fill="#ffe2a8"/><circle cx="422" cy="130" r="150" fill="url(#l)"/>
+    <path d="M96 300l10-54h62l10 54z" fill="#8d5a3c"/><path d="M137 250c-60-20-50-90-34-104 6 30 16 44 28 56-4-40 4-70 22-84 8 40 4 62-2 88 14-18 26-26 42-28-4 40-24 64-56 72z" fill="#3f7a52"/>
+    <g fill="#14161c"><ellipse cx="{cat}" cy="306" rx="24" ry="17"/><circle cx="{cat + 22}" cy="288" r="11"/><path d="M{cat + 13} 282l2-13 8 8zM{cat + 23} 277l8-8 2 13z"/><path d="M{cat - 22} 306q-20-6-14-28" stroke="#14161c" stroke-width="6" fill="none" stroke-linecap="round"/></g>
+    </svg>"""
+    return subprocess.run(["magick", "svg:-", "-quality", "90", "jpg:-"], input=svg.encode(), capture_output=True, check=True).stdout
+
+
 class HAMockHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:
         return
@@ -399,10 +445,60 @@ class HAMockHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _serve_camera(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=--frameboundary")
+        self.end_headers()
+        try:
+            for step in range(100_000):
+                picture = camera_frame(step % 3)
+                self.wfile.write(b"--frameboundary\r\nContent-Type: image/jpeg\r\n")
+                self.wfile.write(f"Content-Length: {len(picture)}\r\n\r\n".encode() + picture + b"\r\n")
+                time.sleep(0.5)
+        except OSError:
+            pass
+
+    def _serve_websocket(self) -> None:
+        """Just the commands that the plugin's helpers send."""
+        digest = hashlib.sha1((self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+        self.wfile.write(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            b"Sec-WebSocket-Accept: " + base64.b64encode(digest) + b"\r\n\r\n"
+        )
+        self.close_connection = True
+
+        def send(message: dict) -> None:
+            data = json.dumps(message).encode()
+            size = bytes([len(data)]) if len(data) < 126 else b"\x7e" + struct.pack("!H", len(data))
+            self.wfile.write(b"\x81" + size + data)
+
+        send({"type": "auth_required"})
+        while len(head := self.rfile.read(2)) == 2 and head[0] & 0x0F == 1:
+            length = head[1] & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self.rfile.read(2))[0]
+            mask = self.rfile.read(4)
+            message = json.loads(bytes(byte ^ mask[i % 4] for i, byte in enumerate(self.rfile.read(length))))
+            results = {"auth/current_user": {"id": DEMO_USER, "name": "Demo"}, "search/related": {}}
+            if message["type"] == "auth":
+                send({"type": "auth_ok"})
+            elif message["type"] in results:
+                send({"id": message["id"], "type": "result", "success": True, "result": results[message["type"]]})
+            else:
+                send({"id": message["id"], "type": "result", "success": False, "error": {"message": "not supported"}})
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
+
+        if path == "/api/websocket":
+            self._serve_websocket()
+            return
+
+        if path.startswith("/api/camera_proxy_stream/"):
+            self._serve_camera()
+            return
 
         if path == "/api/" or path == "/api":
             self._send_json({"message": "API running."})
@@ -444,6 +540,10 @@ class HAMockHandler(BaseHTTPRequestHandler):
                     }
                 )
             self._send_json([points])
+            return
+
+        if path.startswith("/api/logbook") and qs.get("end_time"):
+            self._send_json(demo_habit_log(unquote(path.rsplit("/", 1)[1]), qs["end_time"][0]))
             return
 
         if path.startswith("/api/logbook"):

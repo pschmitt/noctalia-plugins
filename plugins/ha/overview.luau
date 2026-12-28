@@ -40,7 +40,7 @@ function M.evaluate(rules, rows, conditionMatches, labels, icons)
       if icon and icon ~= "" then row.icon = icon end
       -- A number changes all the time, so its age says nothing.
       local since = rule.state ~= nil and row.last_changed or nil
-      items[#items + 1] = { row = row, message = rule.message, since = since }
+      items[#items + 1] = { row = row, message = rule.message, camera = rule.camera, since = since }
     end
   end
   return items

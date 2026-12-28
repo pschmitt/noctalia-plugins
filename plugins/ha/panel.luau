@@ -169,6 +169,7 @@ local function applyStatus(status)
   reconcilePendingFromEntities(entities)
   levels.reconcile(entities)
   widgets.overview.setAttention(status.attention)
+  widgets.habits.set(status.suggestions)
 end
 
 applyLayout(noctalia.state.get("ha.layout"))
@@ -250,6 +251,7 @@ levels.setup(sendCommand, function()
   syncPanelTicks()
   requestRender()
 end)
+widgets.camera.setup("panel", function() requestRender() end)
 
 local function beginPending(entity, opts)
   if type(entity) ~= "table" or type(entity.entity_id) ~= "string" then return end
@@ -1330,39 +1332,19 @@ local function attributeRow(label, value, index)
 end
 
 local function cameraPreview(entity)
-  local previewHeight = 200
-  local openStream = function()
-    sendCommand({ action = "open_camera_stream", entity_id = entity.entity_id })
-  end
-  local preview
-  if type(entity.camera_image) == "string" and entity.camera_image ~= "" then
-    preview = ui.image({
-      path = entity.camera_image,
-      height = previewHeight,
-      radius = 8,
-      fit = "contain",
-      tooltip = "Click to open live camera stream",
-      onClick = openStream,
-    })
-  else
-    preview = ui.column({
-      height = previewHeight,
-      radius = 8,
-      fill = "surface/0.35",
-      align = "center",
-      justify = "center",
-      gap = 8,
-      tooltip = "Click to open live camera stream",
-      onClick = openStream,
-    }, {
-      ui.glyph({ name = "camera-off", size = 32, color = "on_surface_variant" }),
-      ui.label({ text = "No camera snapshot available", fontSize = 12, color = "on_surface_variant" }),
-    })
-  end
   return ui.column({ gap = 2 }, {
-    preview,
-    ui.row({ height = 36, justify = "end", align = "center" }, {
-      ui.button({ text = "Open stream", glyph = "external-link", glyphSize = 16, height = 32, variant = "ghost", tooltip = "Open camera stream in VLC/mpv", onClick = openStream }),
+    widgets.camera.view(entity.entity_id, 352, 300, entity.camera_image),
+    ui.row({ height = 36, justify = "space_between", align = "center" }, {
+      ui.label({ text = widgets.camera.statusText(entity.entity_id), fontSize = 12, color = "on_surface/0.78" }),
+      ui.button({
+        text = "Open in player",
+        glyph = "external-link",
+        glyphSize = 16,
+        height = 32,
+        variant = "ghost",
+        tooltip = "Open the camera stream in mpv or VLC",
+        onClick = function() sendCommand({ action = "open_camera_stream", entity_id = entity.entity_id }) end,
+      }),
     }),
   })
 end
@@ -1643,7 +1625,7 @@ local function detailsView()
   end
   if shared.domainOf(entity.entity_id) == "camera" then
     content[#content + 1] = ui.column(CARD_STYLE, {
-      sectionHeading("camera", "Live preview"),
+      sectionHeading("camera", "Camera"),
       cameraPreview(entity),
     })
   end
@@ -2235,6 +2217,23 @@ local function listView()
             sendCommand(command)
           end,
         })
+        if type(item.camera) == "string" then
+          content[#content + 1] = widgets.camera.view(item.camera, widgets.CONTENT_WIDTH, 260)
+        end
+      end
+      for _, item in ipairs(widgets.habits.current()) do
+        local id = item.row.entity_id
+        if not needsAttention[id] then
+          content[#content + 1] = widgets.habits.card(item, {
+            busyGlyph = pendingActions[id] ~= nil and pendingGlyph() or nil,
+            openDetails = function() openDetails(id) end,
+            send = sendCommand,
+            run = function(command)
+              beginPending(item.row, { action = "habit" })
+              sendCommand(command)
+            end,
+          })
+        end
       end
     end
 

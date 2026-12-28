@@ -430,13 +430,19 @@ EOF
   if plugin_selected ha
   then
     local popup entity
-    for popup in lamp:light.office_desk blinds:cover.office_blinds washer:sensor.washer_status
+    for popup in lamp:light.office_desk blinds:cover.office_blinds washer:sensor.washer_status camera:camera.front_door
     do
       entity="${popup#*:}"
       popup="${popup%%:*}"
       info "Capturing popup: ha ${popup}"
       noctalia msg panel-open pschmitt/ha:flyout "$entity" >/dev/null 2>&1 || true
-      sleep 1
+      # A camera needs a moment for its first picture
+      if [[ "$popup" == camera ]]
+      then
+        sleep 4
+      else
+        sleep 1
+      fi
       raw="${WORK_DIR}/frames/ha-popup-${popup}-raw.png"
       capture_frame "${raw}"
       if ! python3 "${script_dir}/screenshots/compose.py" crop \

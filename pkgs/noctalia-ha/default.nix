@@ -1,4 +1,5 @@
 {
+  ffmpeg-headless,
   lib,
   python3,
   stdenvNoCC,
@@ -24,13 +25,18 @@ stdenvNoCC.mkDerivation {
       ../../plugins/ha/search.luau
       ../../plugins/ha/launcher.luau
       ../../plugins/ha/flyout.luau
+      ../../plugins/ha/camera.luau
+      ../../plugins/ha/habits.luau
+      ../../plugins/ha/ha_client.py
+      ../../plugins/ha/camera-stream.py
+      ../../plugins/ha/habits.py
       ../../plugins/ha/search-related.py
       ../../plugins/ha/translations
       ../../plugins/ha/assets
     ];
   };
 
-  # search-related.py's shebang is patched to this interpreter.
+  # The shebangs of the Python helpers are patched to this interpreter.
   buildInputs = [ python3 ];
 
   dontConfigure = true;
@@ -42,9 +48,11 @@ stdenvNoCC.mkDerivation {
     dest=$out/share/noctalia-plugins/ha
     mkdir -p "$dest"
 
-    cp plugin.toml README.md bar.luau panel.luau service.luau shared.luau layout.luau levels.luau widgets.luau overview.luau search.luau launcher.luau flyout.luau "$dest"/
+    cp plugin.toml README.md bar.luau panel.luau service.luau shared.luau layout.luau levels.luau widgets.luau overview.luau search.luau launcher.luau flyout.luau camera.luau habits.luau ha_client.py "$dest"/
     cp -r translations assets "$dest"/
-    install -Dm755 search-related.py "$dest"/search-related.py
+    install -Dm755 -t "$dest" search-related.py camera-stream.py habits.py
+    substituteInPlace "$dest"/camera-stream.py \
+      --replace-fail 'FFMPEG = "ffmpeg"' 'FFMPEG = "${lib.getExe ffmpeg-headless}"'
 
     runHook postInstall
   '';

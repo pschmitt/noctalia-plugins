@@ -40,6 +40,7 @@ local function sendCommand(command)
 end
 
 levels.setup(sendCommand, requestRender)
+widgets.camera.setup("popup", requestRender)
 
 local function barItem()
   for _, item in ipairs(status.bar_items or {}) do
@@ -408,7 +409,7 @@ end
 
 -- ── The room ─────────────────────────────────────────────────────────────────
 
-local ROOM_DOMAINS = { light = true, cover = true, climate = true, fan = true, media_player = true, switch = true, lock = true, input_boolean = true }
+local ROOM_DOMAINS = { light = true, cover = true, climate = true, fan = true, media_player = true, switch = true, lock = true, input_boolean = true, camera = true }
 
 -- The other devices of the same room, one click away.
 local function roomRow()
@@ -451,6 +452,10 @@ local function controls(row)
     return { plainHeader(row), switchRow(row), slider }
   end
   if domain == "lock" then return { plainHeader(row), lockRow(row) } end
+  if domain == "camera" then
+    local picture = widgets.camera.view(row.entity_id, WIDTH, 260)
+    return { header(row, "camera", "on_surface", widgets.camera.statusText(row.entity_id)), picture }
+  end
   if shared.isToggleable(domain) then return { plainHeader(row), switchRow(row) } end
   return sensorView(row)
 end

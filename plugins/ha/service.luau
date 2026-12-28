@@ -10,6 +10,7 @@
 local shared = require("./shared.luau")
 local layoutFile = require("./layout.luau")
 local overview = require("./overview.luau")
+local habits = require("./habits.luau")
 
 local generation = 0
 local statusRequestActive = false
@@ -138,6 +139,7 @@ local currentStatus = {
   entities = {},
   bar_items = {},
   attention = {},
+  suggestions = {},
   hidden = {},
   section_visibility = {},
   error = "",
@@ -150,6 +152,7 @@ local function publishStatus(patch)
     if patch.entities ~= nil then currentStatus.entities = patch.entities end
     if patch.bar_items ~= nil then currentStatus.bar_items = patch.bar_items end
     if patch.attention ~= nil then currentStatus.attention = patch.attention end
+    if patch.suggestions ~= nil then currentStatus.suggestions = patch.suggestions end
     if patch.hidden ~= nil then currentStatus.hidden = patch.hidden end
     if patch.section_visibility ~= nil then currentStatus.section_visibility = patch.section_visibility end
     if patch.error ~= nil then currentStatus.error = patch.error end
@@ -160,6 +163,7 @@ local function publishStatus(patch)
     entities = currentStatus.entities,
     bar_items = currentStatus.bar_items,
     attention = currentStatus.attention,
+    suggestions = currentStatus.suggestions,
     hidden = currentStatus.hidden,
     section_visibility = currentStatus.section_visibility,
     error = currentStatus.error,
@@ -639,6 +643,7 @@ local function refresh()
       entities = {},
       bar_items = {},
       attention = {},
+      suggestions = {},
       hidden = {},
       section_visibility = {},
       error = "",
@@ -670,6 +675,7 @@ local function refresh()
         entities = {},
         bar_items = {},
         attention = {},
+        suggestions = {},
         hidden = {},
         section_visibility = {},
         error = "",
@@ -765,12 +771,14 @@ local function refresh()
         entities = visibleRows,
         bar_items = barRows,
         attention = overview.evaluate(attentionRules, byId, conditionMatches, labels, icons),
+        suggestions = habits.suggest(byId, hidden, os.time()),
         hidden = hidden,
         section_visibility = sectionVisibility,
         error = "",
         refreshing = false,
         refreshed_at = os.time(),
       })
+      habits.learn(configuredEntities)
     end)
     if not started then
       statusRequestActive = false
@@ -1597,6 +1605,8 @@ local function downloadCameraImage(server, entityId, parsed)
   local attributes = parsed.attributes or {}
   local picture = attributes.entity_picture
   if type(picture) ~= "string" or picture == "" then return end
+  -- The live picture is already there.
+  if noctalia.state.get("ha.camera_live") == entityId then return end
 
   local url = picture
   if picture:match("^https?://") == nil then
@@ -1936,12 +1946,16 @@ end
 local function runCommand(command)
   if type(command) ~= "table" then return end
   if overview.USE_ACTIONS[command.action] then noteUse(command.entity_id) end
+  if type(command.habit) == "string" then habits.accept(command.habit) end
   if command.action == "batch" then
     for _, entry in ipairs(command.commands or {}) do
       if type(entry) == "table" and entry.action ~= "batch" then runCommand(entry) end
     end
   elseif command.action == "refresh" then
     refresh()
+  elseif command.action == "habit_hide" then
+    habits.hide(command.key, command.forever == true)
+    publishStatus({ suggestions = habits.without(currentStatus.suggestions, command.key) })
   elseif command.action == "search" then
     searchEntities(command.query)
   elseif command.action == "open_dashboard" then
@@ -2095,6 +2109,7 @@ function onIpc(event)
 end
 
 noctalia.setUpdateInterval(intervalMs())
+habits.load()
 do
   local dir = noctalia.pluginDataDir()
   if dir then

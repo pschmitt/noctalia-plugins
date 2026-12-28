@@ -123,6 +123,7 @@
             runtimeInputs = [
               noctalia.packages.${system}.default
               pkgs.dbus
+              pkgs.ffmpeg-headless
               pkgs.findutils
               pkgs.fontconfig
               pkgs.gnused

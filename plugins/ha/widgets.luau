@@ -11,6 +11,8 @@ local M = {}
 -- Reached through this module: panel.luau has no room for another local.
 M.overview = require("./overview.luau")
 M.search = require("./search.luau")
+M.camera = require("./camera.luau")
+M.habits = require("./habits.luau")
 
 local HEIGHT = 160
 local COMPACT_HEIGHT = 52

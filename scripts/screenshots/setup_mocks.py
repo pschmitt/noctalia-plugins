@@ -800,6 +800,7 @@ sections:
       - entity_id: climate.living_room
       - entity_id: switch.espresso_machine
       - entity_id: lock.front_door
+      - entity_id: camera.front_door
       - entity_id: sensor.home_power
 
 attention:
