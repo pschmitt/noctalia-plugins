@@ -16,7 +16,7 @@ There is no user-maintained provider or sensor list. Each supported integration 
 
 When an account stops reporting, the bar shows a red warning triangle (with a count if more than one is affected) and the panel lists each affected account above the cards, with a button to open the integration's page in Home Assistant (it shows a pending re-authentication as well as setup errors; the plugin cannot see whether a Repairs issue exists). Since the Repairs list and re-auth flows are only on HA's websocket API, the plugin detects the problem from what the REST API and templates show:
 
-- a config entry that is not loaded (setup error, setup retry, migration error), shown with HA's reason;
+- a config entry that is not loaded (`setup_error`, `migration_error`, `failed_unload`, or stuck in `not_loaded` / `setup_retry` for more than 5 minutes so HA restarts and integration reloads do not trigger false alerts), shown with HA's reason;
 - a loaded config entry none of whose entities has a value for more than 10 minutes (shorter gaps happen after every HA restart). This is what an expired key or token looks like (`ConfigEntryAuthFailed`): HA keeps the entry loaded, raises a re-authentication repair and every sensor becomes unavailable.
 
 Disabled config entries are ignored.

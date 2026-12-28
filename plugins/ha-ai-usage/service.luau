@@ -127,8 +127,13 @@ end
 -- The no-data case gets a grace period, so an HA restart or a single failed
 -- poll does not flash a warning. Some integrations (Antigravity) only refresh
 -- every few minutes and stay unavailable for ~5 minutes after HA restarts.
+-- Similarly, `not_loaded` and `setup_retry` happen normally during HA shutdown,
+-- startup and integration reloads, so they wait for SETUP_GRACE_MS before
+-- surfacing as problems or firing desktop notifications.
 local NO_DATA_GRACE_MS = 600000
+local SETUP_GRACE_MS = 300000
 local TRANSIENT_STATES = { setup_in_progress = true, unload_in_progress = true }
+local SETUP_GRACE_STATES = { not_loaded = true, setup_retry = true }
 local STATE_TEXT = {
   setup_error = "Setup failed",
   setup_retry = "Setup failed, retrying",
@@ -137,6 +142,7 @@ local STATE_TEXT = {
   not_loaded = "Not loaded",
 }
 local noDataSince = {}
+local setupSince = {}
 local hasCompletedInitialPoll = false
 local notifiedProblems = {}
 
@@ -155,17 +161,22 @@ local function computeProblems(entries, liveEntries)
   local withData = {}
   for _, entryId in ipairs(liveEntries or {}) do withData[entryId] = true end
   local now = noctalia.nowMs()
-  local seen = {}
+  local seenNoData = {}
+  local seenSetup = {}
   local problems = {}
   for _, entry in ipairs(entries) do
+    local entryKey = entry.entry_id or entry.title
     local problem = nil
     if entry.state ~= "loaded" then
+      seenSetup[entryKey] = setupSince[entryKey] or now
       if not TRANSIENT_STATES[entry.state] then
-        problem = { kind = "setup", detail = setupDetail(entry) }
+        if not SETUP_GRACE_STATES[entry.state] or now - seenSetup[entryKey] >= SETUP_GRACE_MS then
+          problem = { kind = "setup", detail = setupDetail(entry) }
+        end
       end
     elseif liveEntries ~= nil and not withData[entry.entry_id] then
-      seen[entry.entry_id] = noDataSince[entry.entry_id] or now
-      local darkMs = now - seen[entry.entry_id]
+      seenNoData[entryKey] = noDataSince[entryKey] or now
+      local darkMs = now - seenNoData[entryKey]
       if darkMs >= NO_DATA_GRACE_MS then
         -- No way to tell a failing update from a pending re-auth over REST,
         -- so do not claim either: the integration page shows both.
@@ -180,7 +191,8 @@ local function computeProblems(entries, liveEntries)
       problems[#problems + 1] = problem
     end
   end
-  if liveEntries ~= nil then noDataSince = seen end
+  setupSince = seenSetup
+  if liveEntries ~= nil then noDataSince = seenNoData end
   return problems
 end
 
@@ -315,10 +327,31 @@ local function requestMetrics(server, token, requestGeneration, monitors, failur
   if #monitors == 0 then
     inFlight = false
     inFlightSince = 0
+    if #entries == 0 and #failures > 0 then
+      -- Home Assistant is unreachable (e.g. restarting): keep notification
+      -- state intact, reset startup grace timers for when it comes back, and
+      -- preserve the last known items in the bar.
+      setupSince = {}
+      publishError("Integration discovery failed: " .. table.concat(failures, ", "))
+      return
+    end
     local problems = computeProblems(entries, nil)
-    notifyProblemTransitions(problems)
+    if #failures == 0 then notifyProblemTransitions(problems) end
+    if #failures == 0 and #entries > 0 and #problems == 0 then
+      -- All enabled entries are transiently unloading or starting up (e.g. HA
+      -- restart): keep the last known items visible instead of flashing an
+      -- error in the bar.
+      publishState({
+        problems = problems,
+        error = "",
+        refreshing = false,
+        refreshed_at = noctalia.nowMs(),
+      })
+      return
+    end
     publishError(
-      #failures > 0 and ("Integration discovery failed: " .. table.concat(failures, ", ")) or "No supported, enabled AI usage integrations were found",
+      #failures > 0 and ("Integration discovery failed: " .. table.concat(failures, ", "))
+        or (#entries > 0 and "No supported AI usage integrations are loaded" or "No supported, enabled AI usage integrations were found"),
       { problems = problems, items = {} }
     )
     return
@@ -471,6 +504,7 @@ function onResume()
   inFlight = false
   inFlightSince = 0
   noDataSince = {}
+  setupSince = {}
   refresh()
 end
 

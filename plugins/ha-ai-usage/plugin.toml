@@ -1,6 +1,6 @@
 id = "pschmitt/ha-ai-usage"
 name = "Home Assistant AI Usage"
-version = "0.25.0"
+version = "0.25.1"
 plugin_api = 63
 author = "pschmitt"
 license = "GPL-3.0-only"
