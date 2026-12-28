@@ -1,6 +1,6 @@
 id = "pschmitt/ha-ai-usage"
 name = "Home Assistant AI Usage"
-version = "0.23.0"
+version = "0.24.0"
 plugin_api = 63
 author = "pschmitt"
 license = "GPL-3.0-only"
@@ -52,6 +52,17 @@ default = "detailed"
 options = [
   { value = "icon", label_key = "settings.bar_display_mode.icon" },
   { value = "detailed", label_key = "settings.bar_display_mode.detailed" },
+]
+
+[[setting]]
+key = "bar_metric_mode"
+type = "select"
+label_key = "settings.bar_metric_mode.label"
+description_key = "settings.bar_metric_mode.description"
+default = "quota"
+options = [
+  { value = "quota", label_key = "settings.bar_metric_mode.quota" },
+  { value = "pace", label_key = "settings.bar_metric_mode.pace" },
 ]
 
 [[setting]]

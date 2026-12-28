@@ -27,11 +27,103 @@ local function selectedCards(allCards)
   return shared.selectWindow(cards, shared.config("bar_metric_window", "short"), limit)
 end
 
+local function isPaceMode()
+  return shared.config("bar_metric_mode", "quota") == "pace"
+end
+
 local function metricText(metric)
   return (metric.label or "Usage") .. " " .. shared.displayPercent(
     metric.used,
     noctalia.getConfig("bar_show_remaining") == true
   )
+end
+
+local function tooltipMetricText(metric)
+  local text = metricText(metric)
+  if metric.pace ~= nil then
+    text ..= " (" .. shared.pacePercentText(metric.pace) .. ")"
+  end
+  return text
+end
+
+-- Center-zero diverging pace bar scaled to ±50% (clamped): center tick marks
+-- 0% (on linear schedule), negative pace fills left (under budget) and
+-- positive pace fills right (over budget).
+local PACE_BAR_MAX = 50
+
+local function paceBar(pace, width, height)
+  local tickWidth = width >= 6 and (width % 2 == 0 and 2 or 1) or 1
+  local leftHalf = math.floor((width - tickWidth) / 2)
+  local rightHalf = width - tickWidth - leftHalf
+  local radius = math.min(6, math.max(1, math.floor(height / 2)))
+  local fillColor = shared.barPaceColor(pace)
+  local negFill, posFill = 0, 0
+  if pace ~= nil and math.abs(pace) >= 0.5 then
+    local clamped = math.max(-PACE_BAR_MAX, math.min(PACE_BAR_MAX, pace))
+    local half = clamped < 0 and leftHalf or rightHalf
+    if half > 0 then
+      local fill = math.min(half, math.max(2, math.floor(half * (math.abs(clamped) / PACE_BAR_MAX) + 0.5)))
+      if clamped < 0 then
+        negFill = fill
+      else
+        posFill = fill
+      end
+    end
+  end
+  local tickColor
+  if pace == nil then
+    tickColor = "on_surface/0.30"
+  elseif negFill == 0 and posFill == 0 then
+    tickColor = fillColor
+  else
+    tickColor = "on_surface/0.55"
+  end
+  local leftChildren = {}
+  if negFill > 0 then
+    leftChildren[1] = ui.box({ width = negFill, height = height, radius = radius, fill = fillColor })
+  end
+  local rightChildren = {}
+  if posFill > 0 then
+    rightChildren[1] = ui.box({ width = posFill, height = height, radius = radius, fill = fillColor })
+  end
+  return ui.row({
+    width = width,
+    height = height,
+    radius = radius,
+    fill = "on_surface/0.16",
+    align = "center",
+    gap = 0,
+  }, {
+    ui.row({ width = leftHalf, height = height, align = "center", justify = "end", gap = 0, fill = "#00000000" }, leftChildren),
+    ui.box({ width = tickWidth, height = height, fill = tickColor }),
+    ui.row({ width = rightHalf, height = height, align = "center", justify = "start", gap = 0, fill = "#00000000" }, rightChildren),
+  })
+end
+
+local function paceMetricNodes(metric, stacked)
+  local nodes = {}
+  if not metric then return nodes end
+  local color = shared.barPaceColor(metric.pace)
+  if noctalia.getConfig("bar_show_progress") ~= false then
+    nodes[#nodes + 1] = paceBar(
+      metric.pace,
+      tonumber(shared.config("bar_progress_width", 26)) or 26,
+      tonumber(shared.config("bar_progress_height", 5)) or 5
+    )
+  end
+  if noctalia.getConfig("bar_show_value") == true then
+    nodes[#nodes + 1] = ui.label({
+      text = shared.pacePercentText(metric.pace),
+      fontSize = stacked and 9 or 11,
+      fontWeight = "semibold",
+      color = color,
+      maxLines = 1,
+    })
+  end
+  if noctalia.getConfig("bar_show_reset") == true and metric.reset ~= "" then
+    nodes[#nodes + 1] = ui.label({ text = "↻ " .. shared.resetText(metric.reset, true), fontSize = stacked and 8 or 10, color = "on_surface_variant", maxLines = 1 })
+  end
+  return nodes
 end
 
 -- The progress bar, value and reset label for one metric -- everything
@@ -83,35 +175,65 @@ local function windowMetrics(card)
   return metrics
 end
 
+-- In pace mode, only use metrics that have an HA pace sensor (weekly/monthly).
+-- In "both" mode, keep one row per card when only weekly has a pace sensor,
+-- while still supporting two rows if a provider ever exposes short pace too.
+local function paceMetrics(card, window)
+  if window == "both" then
+    local metrics = {}
+    for _, w in ipairs({ "short", "weekly" }) do
+      for _, metric in ipairs(card.metrics or {}) do
+        if metric.window == w and metric.pace ~= nil then
+          metrics[#metrics + 1] = metric
+          break
+        end
+      end
+    end
+    if #metrics > 0 then return metrics end
+  end
+  local chosen = shared.paceMetricForWindow(card, window)
+  return chosen and { chosen } or {}
+end
+
 local function segment(card)
   local mode = shared.config("bar_display_mode", "detailed")
   local window = shared.config("bar_metric_window", "short")
+  local paceMode = isPaceMode()
   local metrics
-  if window == "both" then
+  if paceMode then
+    metrics = paceMetrics(card, window)
+  elseif window == "both" then
     metrics = windowMetrics(card)
   else
     local chosen = shared.metricForWindow(card, window) or card.primary
     metrics = chosen and { chosen } or {}
   end
   local iconSize = tonumber(shared.config("bar_icon_size", 16)) or 16
-  local leadUsed = metrics[1] and metrics[1].used or (card.primary and card.primary.used or nil)
+  local iconColor
+  if paceMode then
+    iconColor = shared.barPaceColor(metrics[1] and metrics[1].pace or nil)
+  else
+    local leadUsed = metrics[1] and metrics[1].used or (card.primary and card.primary.used or nil)
+    iconColor = shared.colorFor(leadUsed)
+  end
   local children = {
-    providerIcon(card, iconSize, shared.colorFor(leadUsed)),
+    providerIcon(card, iconSize, iconColor),
   }
   if mode == "icon" then return ui.row({ align = "center" }, children) end
   if noctalia.getConfig("bar_show_name") == true then
     children[#children + 1] = ui.label({ text = card.label, fontSize = 11, fontWeight = "semibold", maxLines = 1 })
   end
   local gap = tonumber(shared.config("bar_spacing", 6)) or 6
+  local buildNodes = paceMode and paceMetricNodes or metricNodes
   if #metrics > 1 then
     local rows = {}
     for _, metric in ipairs(metrics) do
-      rows[#rows + 1] = ui.row({ align = "center", gap = gap }, metricNodes(metric, true))
+      rows[#rows + 1] = ui.row({ align = "center", gap = gap }, buildNodes(metric, true))
     end
     local textShown = noctalia.getConfig("bar_show_value") == true or noctalia.getConfig("bar_show_reset") == true
     children[#children + 1] = ui.column({ gap = textShown and 1 or 4, justify = "center" }, rows)
   elseif metrics[1] then
-    for _, node in ipairs(metricNodes(metrics[1], false)) do children[#children + 1] = node end
+    for _, node in ipairs(buildNodes(metrics[1], false)) do children[#children + 1] = node end
   end
   return ui.row({ align = "center", gap = gap }, children)
 end
@@ -129,9 +251,9 @@ local function tooltip(cards)
   for _, card in ipairs(cards) do
     local values = {}
     for _, metric in ipairs(card.metrics) do
-      if shared.isHeadline(metric) then values[#values + 1] = metricText(metric) end
+      if shared.isHeadline(metric) then values[#values + 1] = tooltipMetricText(metric) end
     end
-    if #values == 0 and card.primary then values[#values + 1] = metricText(card.primary) end
+    if #values == 0 and card.primary then values[#values + 1] = tooltipMetricText(card.primary) end
     rows[#rows + 1] = { key = card.label, value = table.concat(values, "\n") }
   end
   if #rows == 0 then rows[#rows + 1] = { key = "AI usage", value = "Waiting for Home Assistant data" } end

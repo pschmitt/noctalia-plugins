@@ -176,10 +176,11 @@ function M.cards(items)
         secondary = tier > 0,
         used = used,
         reset = reset,
-        -- Percentage-points/day versus a flat linear pace to the next reset:
-        -- positive means burning faster than budget (quota risks running out
-        -- early), negative means under budget. Home Assistant only publishes
-        -- this for weekly/category metrics so far, never session/5h ones.
+        -- Percentage points versus a flat linear schedule to the next reset
+        -- (used% - elapsed%): positive means burning faster than budget (quota
+        -- risks running out early), negative means under budget. Home Assistant
+        -- only publishes this for weekly/category metrics so far, never
+        -- session/5h ones.
         pace = pace,
         available = true,
       }
@@ -282,6 +283,26 @@ function M.metricForWindow(card, window)
   return card.primary
 end
 
+-- Pick the metric whose HA pace sensor represents `card` in pace bar mode:
+-- prefer the requested window if it publishes a pace sensor, then fall back
+-- to weekly pace, then any metric on the card with a pace sensor, and finally
+-- the regular window metric so the card still renders with "—".
+function M.paceMetricForWindow(card, window)
+  local metrics = card.metrics or {}
+  if window == "short" or window == "weekly" then
+    for _, metric in ipairs(metrics) do
+      if metric.window == window and metric.pace ~= nil then return metric end
+    end
+  end
+  for _, metric in ipairs(metrics) do
+    if metric.window == "weekly" and metric.pace ~= nil then return metric end
+  end
+  for _, metric in ipairs(metrics) do
+    if metric.pace ~= nil then return metric end
+  end
+  return M.metricForWindow(card, window == "both" and "weekly" or window)
+end
+
 function M.selectWindow(cards, window, limit)
   local selected = {}
   for _, card in ipairs(cards) do
@@ -328,11 +349,23 @@ end
 
 M.timestamp = timestamp
 
--- Positive pace = burning quota faster than a flat linear rate to reset
+local function roundInt(value)
+  return value >= 0 and math.floor(value + 0.5) or math.ceil(value - 0.5)
+end
+
+-- Signed percentage points vs linear schedule ("-23%", "+11%", "0%"), or "—"
+-- when unavailable. Avoids "+0%" / "-0%".
+function M.pacePercentText(pace)
+  if pace == nil then return "—" end
+  local rounded = roundInt(pace)
+  if rounded == 0 then return "0%" end
+  return string.format("%+d%%", rounded)
+end
+
+-- Positive pace = burning quota faster than a flat linear schedule to reset
 -- (risks running out early); negative = under budget. Thresholds are
 -- deliberately looser than the usage color ones: pace is inherently noisy
--- (a single heavy session skews it) and is a secondary signal, not the
--- primary quota color.
+-- (a single heavy session skews it) and is a secondary signal in the panel.
 function M.paceGlyph(pace)
   if pace == nil then return nil end
   if pace > 5 then return "trending-up" end
@@ -346,20 +379,31 @@ function M.paceColor(pace)
   return "on_surface_variant"
 end
 
+-- Primary bar color when pace itself is the displayed metric: calm normal
+-- color while under budget or within the ±5% on-track band, warning above
+-- +5%, critical at +10% and up.
+function M.barPaceColor(pace)
+  if pace == nil then return "on_surface_variant" end
+  if pace >= 10 then return M.config("critical_color", "error") end
+  if pace > 5 then return M.config("warning_color", "tertiary") end
+  return M.config("normal_color", "primary")
+end
+
 function M.paceText(pace)
   if pace == nil then return "" end
-  return string.format("%+.0f%%/day", pace)
+  return M.pacePercentText(pace)
 end
 
 function M.paceTooltip(pace)
   if pace == nil then return nil end
+  local formatted = M.pacePercentText(pace)
   if pace > 5 then
-    return string.format("Pace %+.0f%%/day vs linear budget — burning faster than budget", pace)
+    return string.format("Pace %s vs linear schedule — burning faster than budget", formatted)
   end
   if pace < -5 then
-    return string.format("Pace %+.0f%%/day vs linear budget — under budget", pace)
+    return string.format("Pace %s vs linear schedule — under budget", formatted)
   end
-  return string.format("Pace %+.0f%%/day vs linear budget — on track", pace)
+  return string.format("Pace %s vs linear schedule — on track", formatted)
 end
 
 -- Codex-only: manually redeemable rate-limit resets ("banked resets") granted
