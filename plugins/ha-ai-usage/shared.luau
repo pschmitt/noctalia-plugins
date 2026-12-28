@@ -42,6 +42,74 @@ local function contains(value, fragment)
   return value:lower():find(fragment:lower(), 1, true) ~= nil
 end
 
+local TINTABLE_SVGS = {
+  claude = '<svg role="img" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path fill="__FILL__" fill-rule="evenodd" clip-rule="evenodd" d="M20.998 10.949H24v3.102h-3v3.028h-1.487V20H18v-2.921h-1.487V20H15v-2.921H9V20H7.488v-2.921H6V20H4.487v-2.921H3V14.05H0V10.95h3V5h17.998v5.949zM6 10.949h1.488V8.102H6v2.847zm10.51 0H18V8.102h-1.49v2.847z"/></svg>',
+  antigravity = '<svg role="img" viewBox="13 18 85 78" xmlns="http://www.w3.org/2000/svg"><path fill="__FILL__" d="M89.6992 93.695C94.3659 97.195 101.366 94.8617 94.9492 88.445C75.6992 69.7783 79.7825 18.445 55.8659 18.445C31.9492 18.445 36.0325 69.7783 16.7825 88.445C9.78251 95.445 17.3658 97.195 22.0325 93.695C40.1159 81.445 38.9492 59.8617 55.8659 59.8617C72.7825 59.8617 71.6159 81.445 89.6992 93.695Z"/></svg>',
+}
+
+local tintedSvgCache = {}
+local tintedSvgFailed = {}
+
+function M.normalizeHex(value)
+  local raw = M.trim(value)
+  if raw == "" then return nil end
+  local hex6 = raw:match("^#?(%x%x%x%x%x%x)$")
+  if hex6 then return "#" .. hex6:lower() end
+  local hex3 = raw:match("^#?(%x%x%x)$")
+  if hex3 then
+    local r, g, b = hex3:sub(1, 1), hex3:sub(2, 2), hex3:sub(3, 3)
+    return ("#" .. r .. r .. g .. g .. b .. b):lower()
+  end
+  return nil
+end
+
+function M.cardIconColor(card)
+  local colors = noctalia.getConfig("card_icon_colors")
+  if type(colors) ~= "table" then return nil end
+  local haystack = ((card.label or "") .. " " .. (card.id or "")):lower()
+  local bestKey, bestColor = nil, nil
+  for key, value in pairs(colors) do
+    local fragment = M.trim(key):lower()
+    local color = type(value) == "string" and M.trim(value) or ""
+    if fragment ~= "" and color ~= "" and haystack:find(fragment, 1, true) then
+      if bestKey == nil or #fragment > #bestKey or (#fragment == #bestKey and fragment < bestKey) then
+        bestKey = fragment
+        bestColor = color
+      end
+    end
+  end
+  return bestColor
+end
+
+local function tintedSvgPath(kind, hex)
+  local template = TINTABLE_SVGS[kind]
+  if not template then return nil end
+  local key = kind .. ":" .. hex
+  local cached = tintedSvgCache[key]
+  if cached ~= nil then return cached end
+  if tintedSvgFailed[key] then return nil end
+  local dataDir = noctalia.pluginDataDir()
+  if not dataDir or dataDir == "" then return nil end
+  local path = dataDir .. "/icon-" .. kind .. "-" .. hex:sub(2) .. ".svg"
+  local svg = template:gsub("__FILL__", hex, 1)
+  if not noctalia.writeFile(path, svg) then
+    tintedSvgFailed[key] = true
+    return nil
+  end
+  tintedSvgCache[key] = path
+  return path
+end
+
+function M.providerIcon(card, size, fallbackColor)
+  local custom = M.cardIconColor(card)
+  local hex = custom and M.normalizeHex(custom) or nil
+  if card.image then
+    local path = (hex and tintedSvgPath(card.integration, hex)) or card.image
+    return ui.image({ path = path, width = size, height = size, fit = "contain" })
+  end
+  return ui.glyph({ name = card.glyph, size = size, color = hex or custom or fallbackColor })
+end
+
 local PROVIDERS = {
   claude = { label = "Claude", image = "assets/claude-code.svg", order = 1 },
   codex = { label = "Codex", glyph = "brand-openai", order = 2 },
@@ -148,7 +216,7 @@ function M.cards(items)
       local id, label, glyph, image, order = cardDetails(item)
       local card = byId[id]
       if not card then
-        card = { id = id, label = label, glyph = glyph, image = image, order = order, metrics = {} }
+        card = { id = id, integration = M.trim(item.integration), label = label, glyph = glyph, image = image, order = order, metrics = {} }
         byId[id] = card
       end
       -- Codex-only: manually redeemable rate-limit resets ("banked resets")

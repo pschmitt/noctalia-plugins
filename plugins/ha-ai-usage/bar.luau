@@ -16,11 +16,6 @@ end
 
 applyState(noctalia.state.get("ha_ai_usage.state"))
 
-local function providerIcon(card, size, color)
-  if card.image then return ui.image({ path = card.image, width = size, height = size, fit = "contain" }) end
-  return ui.glyph({ name = card.glyph, size = size, color = color })
-end
-
 local function selectedCards(allCards)
   local limit = math.max(1, math.min(20, tonumber(shared.config("bar_metric_limit", 3)) or 3))
   local cards = shared.filterCards(allCards, shared.config("bar_card_filter", ""))
@@ -217,7 +212,7 @@ local function segment(card)
     iconColor = shared.colorFor(leadUsed)
   end
   local children = {
-    providerIcon(card, iconSize, iconColor),
+    shared.providerIcon(card, iconSize, iconColor),
   }
   if mode == "icon" then return ui.row({ align = "center" }, children) end
   if noctalia.getConfig("bar_show_name") == true then

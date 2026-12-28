@@ -25,11 +25,6 @@ local function animationsEnabled()
   return noctalia.getConfig("animations_enabled") ~= false
 end
 
-local function providerIcon(card, size, color)
-  if card.image then return ui.image({ path = card.image, width = size, height = size, fit = "contain" }) end
-  return ui.glyph({ name = card.glyph, size = size, color = color })
-end
-
 -- The reset-countdown ring on the left, usage percentage on the right (a
 -- linear bar): the bar answers "how much is used", the ring answers "how
 -- long until it's back", and neither substitutes for the other.
@@ -198,7 +193,7 @@ local function card(card, compact, allMetrics, columns)
   end
   local primaryUsed = card.primary and card.primary.used or nil
   local titleRow = {
-    providerIcon(card, compact and 14 or 18, shared.colorFor(primaryUsed)),
+    shared.providerIcon(card, compact and 14 or 18, shared.colorFor(primaryUsed)),
     ui.label({ text = card.label, fontSize = compact and 13 or 15, fontWeight = "bold", flexGrow = 1 }),
   }
   local bankedText = shared.bankedResetsText(card.bankedAvailable, card.bankedExpiry)

@@ -29,6 +29,7 @@
     "critical_color": { "label": "Shared: Critical color", "description": "Color at or above the critical threshold. Used by the bar and the panel." },
     "warning_threshold": { "label": "Shared: Warning threshold (%)", "description": "Usage percentage that switches to the warning color." },
     "critical_threshold": { "label": "Shared: Critical threshold (%)", "description": "Usage percentage that switches to the critical color." },
+    "card_icon_colors": { "label": "Shared: Card icon colors", "description": "Map case-insensitive card name fragments (e.g. WIIT, Pro, Codex) to hex colors (e.g. #af87ff) to tint provider icons in both the bar and panel. Longest matching fragment wins." },
     "bar_icon_size": { "label": "Bar: Icon size", "description": "Bar icon size in pixels." },
     "bar_progress_width": { "label": "Bar: Progress width", "description": "Bar progress width in pixels." },
     "bar_progress_height": { "label": "Bar: Progress height", "description": "Bar progress height in pixels." },

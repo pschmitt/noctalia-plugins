@@ -1,6 +1,6 @@
 id = "pschmitt/ha-ai-usage"
 name = "Home Assistant AI Usage"
-version = "0.24.0"
+version = "0.25.0"
 plugin_api = 63
 author = "pschmitt"
 license = "GPL-3.0-only"
@@ -254,6 +254,13 @@ type = "bool"
 label_key = "settings.animations_enabled.label"
 description_key = "settings.animations_enabled.description"
 default = true
+
+[[setting]]
+key = "card_icon_colors"
+type = "string_map"
+label_key = "settings.card_icon_colors.label"
+description_key = "settings.card_icon_colors.description"
+default = {}
 
 [[service]]
 id = "poller"
